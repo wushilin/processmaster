@@ -321,6 +321,10 @@ pub struct AppDefinition {
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 
+    /// Whether boot/reconcile starts this service. Manual starts are unaffected.
+    #[serde(default = "default_auto_start")]
+    pub auto_start: bool,
+
     /// Cron schedule (5-field: `min hour day-of-month month day-of-week`).
     /// Minimum resolution is one minute (processmaster evaluates schedules on minute boundaries).
     #[serde(default)]
@@ -528,6 +532,10 @@ fn default_enabled() -> bool {
     true
 }
 
+fn default_auto_start() -> bool {
+    true
+}
+
 fn default_stop_grace_period_ms() -> u64 {
     5_000
 }
@@ -640,6 +648,11 @@ pub(crate) struct ProcessSection {
 pub(crate) struct GlobalSection {
     #[serde(default = "default_enabled")]
     enabled: bool,
+    /// Start this service when the daemon boots or reconciles (`pmctl update`).
+    /// `false` keeps it down until an operator starts it; once started it is
+    /// supervised normally (crash restarts follow `restart_policy`).
+    #[serde(default = "default_auto_start")]
+    auto_start: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -835,6 +848,14 @@ impl AppConfigFile {
                 application
             );
         }
+        // Scheduled jobs are never auto-started (the schedule starts them), so
+        // `auto_start: false` there would look meaningful while doing nothing.
+        if process.schedule.is_some() && self.global.as_ref().is_some_and(|g| !g.auto_start) {
+            anyhow::bail!(
+                "service {}: `global.auto_start` applies to services, not scheduled jobs (`process.schedule`)",
+                application
+            );
+        }
 
         fn parse_schedule_boundary_ms(spec: Option<String>, kind: &str, end_of_day: bool) -> anyhow::Result<Option<i64>> {
             let Some(raw) = spec else { return Ok(None) };
@@ -916,7 +937,7 @@ impl AppConfigFile {
             stop_command_stderr: default_stop_command_stderr_path(),
             hints: vec![],
         });
-        let global = self.global.unwrap_or(GlobalSection { enabled: default_enabled() });
+        let global = self.global.unwrap_or(GlobalSection { enabled: default_enabled(), auto_start: default_auto_start() });
         let resources = self.resources.unwrap_or(ResourcesSection {
             max_cpu: default_max_str(),
             max_memory: default_max_str(),
@@ -1191,6 +1212,7 @@ impl AppConfigFile {
             rotation_backups,
             log_compression_enabled: logs.compression_enabled,
             enabled: global.enabled,
+            auto_start: global.auto_start,
             schedule: process.schedule,
             schedule_not_before_ms,
             schedule_not_after_ms,
@@ -1256,11 +1278,13 @@ pub(crate) fn render_auto_service_yaml(
     #[serde(deny_unknown_fields)]
     struct YamlGlobal {
         enabled: bool,
+        auto_start: bool,
     }
     impl Default for YamlGlobal {
         fn default() -> Self {
             Self {
                 enabled: default_enabled(),
+                auto_start: default_auto_start(),
             }
         }
     }
@@ -1566,6 +1590,36 @@ provisioning:
         assert_eq!(def.alt_log_file_hint, [PathBuf::from("/srv/apps/web/logs/extra.log")]);
         assert_eq!(def.environment[0].value, "@file:///srv/apps/web/secret");
         assert_eq!(def.provisioning[0].path, Path::new("/srv/apps/web/bin/run"));
+    }
+
+    #[test]
+    fn auto_start_defaults_to_true_and_can_be_disabled() {
+        let base = "application: web\nprocess:\n  working_directory: /srv/w\n  start_command: [/bin/true]\n";
+        let def = parse_confd(base).unwrap();
+        assert!(def.enabled && def.auto_start);
+        // A `global:` section without the key still defaults it to true.
+        let def = parse_confd(&format!("{base}global:\n  enabled: true\n")).unwrap();
+        assert!(def.auto_start);
+
+        let def = parse_confd(&format!("{base}global:\n  auto_start: false\n")).unwrap();
+        assert!(def.enabled, "auto_start does not touch enabled");
+        assert!(!def.auto_start);
+    }
+
+    #[test]
+    fn auto_start_false_is_rejected_for_scheduled_jobs() {
+        let job = "application: job\nprocess:\n  working_directory: /srv/w\n  start_command: [/bin/true]\n  \
+                   schedule: \"*/5 * * * *\"\n";
+        let err = parse_confd(&format!("{job}global:\n  auto_start: false\n")).unwrap_err();
+        assert!(format!("{err:#}").contains("auto_start"), "{err:#}");
+        // Spelling out the default is harmless.
+        assert!(parse_confd(&format!("{job}global:\n  auto_start: true\n")).is_ok());
+    }
+
+    #[test]
+    fn auto_service_template_spells_out_auto_start() {
+        let y = render_auto_service_yaml("web", "nobody", "nogroup").unwrap();
+        assert!(y.contains("auto_start: true"), "{y}");
     }
 
     #[test]

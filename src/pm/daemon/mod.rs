@@ -297,7 +297,8 @@ pub async fn run_daemon_async(cfg: MasterConfig) -> anyhow::Result<()> {
 
     // If processmaster crashed previously while using capture-only stdout/stderr, services may
     // still be running but their stdout/stderr pipes are no longer drained. Best-effort:
-    // - if enabled: force-restart to reattach logging + supervision
+    // - if enabled: force-restart to reattach logging + supervision (this includes
+    //   `auto_start: false` services: running means an operator started them)
     // - if disabled: stop (enforce desired state)
     restart_or_stop_running_services_on_boot(Arc::clone(&state)).await;
 

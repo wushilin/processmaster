@@ -9,8 +9,12 @@
 application: example-service
 
 global:
-  # If false, processmaster will not auto-start this service on boot/update.
+  # If false, processmaster never starts or restarts this service (only `pmctl start --force`).
   enabled: true
+
+  # If false, the service is not started on daemon boot or `pmctl update`, but a plain
+  # `pmctl start` works and, once running, it is supervised as usual. Services only.
+  auto_start: true
 
 process:
   # Required unless you use global.auto_service_directory (auto-services can omit this and it will default).

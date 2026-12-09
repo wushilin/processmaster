@@ -360,6 +360,12 @@ pub(super) async fn do_update_async(state: &Arc<Mutex<DaemonState>>) -> anyhow::
         if def.schedule.is_some() {
             continue;
         }
+        // An `auto_start: false` service picks up a modified definition only if it
+        // is running; editing its file must not start it.
+        if !def.auto_start && !cgroup_running_async(&cfg, name).await.unwrap_or(false) {
+            pm_event_state(state, "reconcile", Some(name), "skip reason=auto_start_false_not_running");
+            continue;
+        }
         // Respect operator intent to keep the service stopped ("user_stop" flag).
         let stopped_by_user = {
             let ri = {
@@ -502,7 +508,10 @@ pub(super) async fn start_enabled_services_async(state: &Arc<Mutex<DaemonState>>
         let st = state.lock().unwrap_or_else(|p| p.into_inner());
         let mut names = vec![];
         for (name, def) in &st.defs {
-            if def.enabled && def.schedule.is_none() {
+            // `auto_start: false` services start only by operator action. Ones that
+            // are already running are left alone here (and restarted on daemon boot by
+            // `restart_or_stop_running_services_on_boot`, which honors a manual start).
+            if def.enabled && def.auto_start && def.schedule.is_none() {
                 names.push(name.clone());
             }
         }
@@ -1064,6 +1073,7 @@ pub(super) fn do_status(state: &Arc<Mutex<DaemonState>>, name: Option<&str>) -> 
         entries.push(StatusEntry {
             application: app.clone(),
             enabled: def.enabled,
+            auto_start: def.auto_start,
             running: !pids.is_empty(),
             actual,
             phase,
