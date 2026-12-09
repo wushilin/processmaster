@@ -618,9 +618,10 @@
   }
 
   function enabledIconFor(s) {
-    return s.enabled
-      ? `<span class="pm-enabled is-on" title="Enabled: starts with processmaster">On</span>`
-      : `<span class="pm-enabled is-off" title="Disabled: will not be started">Off</span>`;
+    if (!s.enabled) return `<span class="pm-enabled is-off" title="Disabled: will not be started">Off</span>`;
+    return s.auto_start === false
+      ? `<span class="pm-enabled is-on" title="Manual: enabled, but not started with processmaster; supervised once started">Manual</span>`
+      : `<span class="pm-enabled is-on" title="Enabled: starts with processmaster">On</span>`;
   }
 
   function flagsCellFor(s) {

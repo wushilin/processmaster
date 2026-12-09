@@ -35,11 +35,12 @@ struct Service {
     max_restarts: usize,
     stop_grace_period_ms: u64,
     max_pids: Option<u64>,
+    auto_start: bool,
 }
 
 impl Service {
     fn new(script: &'static str) -> Self {
-        Service { script, policy: "always", max_restarts: 50, stop_grace_period_ms: 2_000, max_pids: None }
+        Service { script, policy: "always", max_restarts: 50, stop_grace_period_ms: 2_000, max_pids: None, auto_start: true }
     }
     fn policy(mut self, p: &'static str) -> Self {
         self.policy = p;
@@ -55,6 +56,10 @@ impl Service {
     }
     fn max_pids(mut self, n: u64) -> Self {
         self.max_pids = Some(n);
+        self
+    }
+    fn auto_start(mut self, on: bool) -> Self {
+        self.auto_start = on;
         self
     }
 }
@@ -109,35 +114,79 @@ impl Harness {
             &dir.join("conf.d").join(format!("{APP}.yaml")),
             &format!(
                 "application: {APP}\n\
+                 global:\n  auto_start: {}\n\
                  process:\n  working_directory: {}\n  start_command: [\"/bin/sh\", \"-c\", {script}]\n  \
                  stop_grace_period_ms: {}\n\
                  restart_policy:\n  policy: {}\n{tolerance}{resources}",
+                svc.auto_start,
                 work.display(),
                 svc.stop_grace_period_ms,
                 svc.policy,
             ),
         );
 
-        let log = std::fs::File::create(dir.join("daemon.out")).unwrap();
+        let mut h = Harness { dir, sock, cgroup: PathBuf::from("/sys/fs/cgroup").join(&name), daemon: None };
+        h.spawn_daemon();
+        h
+    }
+
+    fn spawn_daemon(&mut self) {
+        assert!(self.daemon.is_none(), "daemon already running");
+        // Appends, so output from an earlier daemon in the same test is kept.
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("daemon.out"))
+            .unwrap();
         let daemon = Command::new(env!("CARGO_BIN_EXE_processmaster"))
             .arg("-c")
-            .arg(dir.join("config.yaml"))
-            .current_dir(&dir)
+            .arg(self.dir.join("config.yaml"))
+            .current_dir(&self.dir)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
             .expect("spawn processmaster");
-        let h = Harness {
-            dir,
-            sock,
-            cgroup: PathBuf::from("/sys/fs/cgroup").join(&name),
-            daemon: Some(daemon),
-        };
-        h.wait_for("the daemon to answer", Duration::from_secs(15), || {
-            rpc::client_call(&h.sock, Request::ServerVersion).map(|r| r.ok).unwrap_or(false)
+        self.daemon = Some(daemon);
+        self.wait_for("the daemon to answer", Duration::from_secs(15), || {
+            rpc::client_call(&self.sock, Request::ServerVersion).map(|r| r.ok).unwrap_or(false)
         });
-        h
+    }
+
+    /// Stop the daemon. `graceful` sends SIGTERM (it stops every service first, like
+    /// a host shutdown); otherwise SIGKILL, a crash that leaves services running.
+    fn stop_daemon(&mut self, graceful: bool) {
+        let Some(mut d) = self.daemon.take() else { return };
+        let pid = nix::unistd::Pid::from_raw(d.id() as i32);
+        let sig = if graceful { nix::sys::signal::Signal::SIGTERM } else { nix::sys::signal::Signal::SIGKILL };
+        let _ = nix::sys::signal::kill(pid, sig);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline && matches!(d.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = d.kill();
+        let _ = d.wait();
+        // A killed daemon leaves its socket file behind; the next one replaces it.
+    }
+
+    fn update(&self) {
+        let r = self.call(Request::Update);
+        assert!(r.ok, "update: {}", r.message);
+    }
+
+    /// Rewrite the service definition with a new mtime, as an operator edit would.
+    fn touch_definition(&self) {
+        let p = self.dir.join("conf.d").join(format!("{APP}.yaml"));
+        let body = std::fs::read_to_string(&p).unwrap();
+        // mtime granularity: make sure the edit is seen as a change.
+        std::thread::sleep(Duration::from_millis(1100));
+        write_trusted(&p, &format!("{body}# edited\n"));
+    }
+
+    fn start_service(&self) {
+        // A start reports an error if the process exits right away; these scenarios
+        // only check what happens afterwards.
+        let _ = rpc::client_call(&self.sock, Request::Start { name: APP.to_string(), force: false });
     }
 
     fn work(&self) -> PathBuf {
@@ -185,17 +234,8 @@ impl Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
-        if let Some(mut d) = self.daemon.take() {
-            // SIGTERM runs the daemon's graceful shutdown (stop all, drain cgroups).
-            let pid = nix::unistd::Pid::from_raw(d.id() as i32);
-            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while Instant::now() < deadline && matches!(d.try_wait(), Ok(None)) {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            let _ = d.kill();
-            let _ = d.wait();
-        }
+        // SIGTERM runs the daemon's graceful shutdown (stop all, drain cgroups).
+        self.stop_daemon(true);
         // Anything left behind in our cgroup tree is killed, then the tree is removed.
         let _ = std::fs::write(self.cgroup.join("cgroup.kill"), "1");
         for _ in 0..50 {
@@ -448,4 +488,92 @@ fn manual_start_recovers_a_failed_service() {
         h.count_lines("starts") >= before + 2
     });
     h.wait_for("FAILED again", Duration::from_secs(15), || h.status().phase == "FAILED");
+}
+
+// ---- auto_start: false ------------------------------------------------------------
+
+/// Not started when the daemon boots, nor by `update` (reconcile), nor by an edit to
+/// its definition, but shown as enabled and startable without `--force`.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn auto_start_false_service_stays_down_until_started() {
+    let h = Harness::start(Service::new("echo start >> starts; exec sleep 300").auto_start(false));
+    std::thread::sleep(Duration::from_secs(2));
+    let s = h.status();
+    assert!(s.enabled && !s.auto_start, "{s:?}");
+    assert!(!s.running, "{s:?}");
+    assert_eq!(h.count_lines("starts"), 0, "--- daemon output ---\n{}", h.daemon_output());
+
+    h.update();
+    h.touch_definition();
+    h.update();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(h.count_lines("starts"), 0, "update must not start it\n{}", h.daemon_output());
+
+    let r = h.call(Request::Start { name: APP.to_string(), force: false });
+    assert!(r.ok, "a plain start must work: {}", r.message);
+    h.wait_for("RUNNING", Duration::from_secs(10), || h.status().actual == "RUNNING");
+    assert_eq!(h.count_lines("starts"), 1);
+}
+
+/// Once an operator starts it, it is supervised like any service: a crash is
+/// restarted under its restart_policy.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn auto_start_false_service_is_supervised_once_started() {
+    let h = Harness::start(Service::new("echo start >> starts; sleep 1; exit 1").auto_start(false));
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(h.count_lines("starts"), 0);
+    h.start_service();
+    h.wait_for("crash restarts", Duration::from_secs(15), || h.count_lines("starts") >= 3);
+}
+
+/// A modified definition restarts a running `auto_start: false` service (it picks
+/// up the change) and keeps it running.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn auto_start_false_running_service_picks_up_definition_changes() {
+    let h = Harness::start(Service::new("echo start >> starts; exec sleep 300").auto_start(false));
+    h.start_service();
+    h.wait_for("RUNNING", Duration::from_secs(10), || h.status().actual == "RUNNING");
+    h.touch_definition();
+    h.update();
+    h.wait_for("a restart under the new definition", Duration::from_secs(15), || h.count_lines("starts") == 2);
+    h.wait_for("RUNNING again", Duration::from_secs(10), || h.status().actual == "RUNNING");
+}
+
+/// A host reboot / clean daemon restart (SIGTERM stops every service) leaves it
+/// down: the new daemon does not start it.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn auto_start_false_service_is_not_started_after_a_clean_daemon_restart() {
+    let mut h = Harness::start(Service::new("echo start >> starts; exec sleep 300").auto_start(false));
+    h.start_service();
+    h.wait_for("RUNNING", Duration::from_secs(10), || h.status().actual == "RUNNING");
+
+    h.stop_daemon(true);
+    h.spawn_daemon();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!h.status().running, "--- daemon output ---\n{}", h.daemon_output());
+    assert_eq!(h.count_lines("starts"), 1);
+}
+
+/// The daemon crashes (or is upgraded with SIGKILL) while the service runs: the
+/// operator's start is honored, so the new daemon re-adopts it (restarting it to
+/// reattach its logs) instead of stopping it.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn auto_start_false_running_service_survives_a_daemon_crash() {
+    let mut h = Harness::start(Service::new("echo start >> starts; exec sleep 300").auto_start(false));
+    h.start_service();
+    h.wait_for("RUNNING", Duration::from_secs(10), || h.status().actual == "RUNNING");
+
+    h.stop_daemon(false);
+    h.spawn_daemon();
+    h.wait_for("the service to be re-adopted", Duration::from_secs(15), || {
+        h.count_lines("starts") == 2 && h.status().actual == "RUNNING"
+    });
+    // Still supervised afterwards.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(h.status().actual, "RUNNING");
 }

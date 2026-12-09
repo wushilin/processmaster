@@ -79,6 +79,10 @@ pub enum Request {
     Status { name: Option<String> },
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_log_lines() -> usize {
     50
 }
@@ -100,6 +104,9 @@ pub struct EventEntry {
 pub struct StatusEntry {
     pub application: String,
     pub enabled: bool,
+    /// `false`: enabled, but started only by an operator (not on boot/update).
+    #[serde(default = "default_true")]
+    pub auto_start: bool,
     pub running: bool,
     /// Actual state (cgroup truth): RUNNING / STOPPED
     #[serde(default)]
@@ -333,7 +340,11 @@ impl Response {
             } else {
                 s.phase.as_str()
             };
-            let enabled = if s.enabled { "enabled" } else { "disabled" };
+            let enabled = match (s.enabled, s.auto_start) {
+                (false, _) => "disabled",
+                (true, true) => "enabled",
+                (true, false) => "manual",
+            };
             let src = s
                 .source_file
                 .as_deref()

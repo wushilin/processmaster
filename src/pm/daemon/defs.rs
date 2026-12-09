@@ -362,6 +362,7 @@ pub(super) fn build_auto_service_def(
         rotation_backups: Some(10),
         log_compression_enabled: true,
         enabled: true,
+        auto_start: true,
         schedule: None,
         schedule_not_before_ms: None,
         schedule_not_after_ms: None,

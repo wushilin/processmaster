@@ -231,6 +231,8 @@ pmctl logs <app> [-n 50]                    # recent stdout/stderr + hinted log 
 pmctl logs -f [filename]                    # follow logs live (all apps, or filter by basename)
 pmctl start|stop|restart <app> [--force]    # --force starts even if disabled (doesn't edit YAML)
 pmctl enable|disable <app>                  # writes enabled: true/false into the service YAML
+                                            # (`global.auto_start: false` instead keeps it down at
+                                            # boot/update but allows a plain start + supervision)
 pmctl update                                # reload service definitions, reconcile, run pending provisioning
 pmctl flag <app> <f1,f2> [--ttl 10m]        # set user flags; unflag to remove
 pmctl perf-metrics <app> [--interval-ms N|--once]  # cgroup mem/swap/cpu/io + PSI + throttling
