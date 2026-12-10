@@ -458,6 +458,125 @@ Environment values support indirections for secrets/config blobs:
 - `@base64://...`
 - `@hex://...`
 
+## Jails (`process.jail`)
+
+A jailed service sees its **working directory as `/`** and nothing of the host except what
+you mount in. It is a lightweight alternative to a container: no image, no runtime, the
+same supervision as any service.
+
+```yaml
+application: myapp
+process:
+  working_directory: /opt/myapp         # becomes "/" inside the jail
+  user: appuser                         # required, and not root
+  start_command: ["./bin/myapp"]        # paths as seen inside the jail
+  jail: true
+  jail_mounts:                          # optional; omit for nothing extra
+    - $essential                        # /usr /bin /sbin /lib /lib64 /etc, read-only
+    - /opt/jdk                          # host /opt/jdk -> /opt/jdk, read-only
+    - { source: /xfsdata/data, target: /mydata, writable: true }
+```
+
+What the service sees:
+
+| Path | What it is |
+|---|---|
+| `/` | The working directory, writable as far as file permissions allow |
+| `jail_mounts` entries | Host paths, **read-only** unless `writable: true` |
+| `/proc` | Its own: the service is in its own PID namespace and sees only its own processes |
+| `/dev` | `null`, `zero`, `full`, `random`, `urandom` and the `fd`/`stdin`/`stdout`/`stderr` links, read-only |
+| `/tmp` | `<working_directory>/tmp`, **emptied before every start** |
+| Anything else (`/home`, `/root`, `/var`, `/run`, other services) | Not there |
+
+`jail_mounts` entries:
+
+- `$essential`: the built-in set `/usr /bin /sbin /lib /lib64 /etc`, read-only. Enough for
+  dynamically linked programs, shells and interpreters. Paths the host does not have are
+  skipped; where `/lib` etc. are symlinks on the host (`/lib -> usr/lib`), the symlink is
+  recreated. A built-in never covers something the working directory already has: if your
+  app has its own non-empty `etc/` or `bin/`, that one wins and the built-in is skipped (logged).
+- `/path`: host `/path` at the same path, read-only. A file or a directory.
+- `{source, target, writable}`: mount `source` at `target`. `writable: true` only lifts
+  the read-only mount; normal file permissions still decide (no uid mapping: the service
+  user inside is the same user outside). A data directory therefore needs to be writable
+  by the service user on the host (e.g. `chown`, or `provisioning:`).
+
+Rules, checked when the definition loads (`pmctl update`):
+
+- `user` is required and must not be `root`/`0`; `jail_mounts` requires `jail: true`.
+- Paths are absolute, without `.`/`..`; the target cannot be `/` or under `/proc`, `/dev`, `/tmp`.
+- Unknown `$aliases`, missing sources of explicit entries and duplicate targets are errors.
+
+How it works, and what it guarantees:
+
+- The daemon prepares the working directory as root: it creates the mount points (empty
+  directories such as `usr/`, `etc/`, `proc/`, `dev/`) and the `$essential` symlinks in it,
+  and resets `tmp/`. Nothing there follows a symlink: a mount point the service replaced with
+  a symlink makes the start fail instead.
+- The launcher enters a private mount namespace and a private PID namespace, bind-mounts
+  everything (`nosuid`, `nodev`, read-only unless `writable`), and `pivot_root`s into the
+  working directory. Only then does it switch to the service user, with `no_new_privs` set
+  (setuid binaries cannot regain privileges), and exec the command.
+- A mount inside another mount (e.g. `- { source: ./hosts, target: /etc/hosts }` with
+  `$essential`) needs the path to exist in the outer mount's source (`/etc/hosts` does).
+- `stop_command` runs **inside the running jail** (same files, same PIDs, so
+  `kill $(cat app.pid)` works). Cron jobs run jailed the same way, each run in a fresh jail.
+- Stop signals, `cgroup.kill`, resource limits and restart policies work as for any service.
+  In `ps` a jailed service shows two helpers in its cgroup: `pm-jail` (holds the process the
+  daemon started, passes on the exit code) and `pm-jail-init` (PID 1 inside the jail).
+
+What does my program need mounted? Start from nothing and add what it reads. Tested
+(`tests/supervisor_scenarios.rs`, the `jail_*` scenarios):
+
+| Program | `jail_mounts` | Why |
+|---|---|---|
+| Static binary (Rust `*-musl`, Go `CGO_ENABLED=0`) serving HTTP or files | none | Listening and accepting work without any file; the host reaches it on its port (shared network). Add a read-only mount for content it serves. |
+| Static binary calling out by IP address | none | The network works without files. |
+| Static binary calling out by **name** | `/etc/resolv.conf`, `/etc/hosts` | Without them names do not resolve, not even `localhost`. |
+| Any program making **HTTPS** calls with the system CA store | the CA store: `/etc/pki` (RHEL/EL), `/etc/ssl/certs` (Debian) | Without it, certificate verification fails. On EL, `/etc/pki/tls/certs/ca-bundle.crt` is a symlink into `/etc/pki/ca-trust`, so mounting only `/etc/pki/tls/certs` leaves it dangling: mount `/etc/pki`. Programs that bundle their roots (e.g. rustls with `webpki-roots`) need nothing. |
+| Program that shows local time | `/etc/localtime` | Otherwise UTC, silently. |
+| Dynamically linked program, shell script, Java, Python | `$essential` | The loader (`/lib64/ld-linux-*`), shared libraries, `/bin/sh`. Without it exec fails with "No such file or directory", although the file is there. |
+| Needs random data | none | `getrandom()` needs no file, and `/dev/urandom` is always there. |
+
+Prefer the smallest set. `$essential` is not free: it gives code running in the jail
+`sh`, `curl`, interpreters and the readable part of the host's `/etc`. The scenario
+`jail_static_file_server_needs_no_mounts_and_leaks_nothing` shows the difference: a file
+server with a path-traversal bug (`GET /../../etc/passwd`) leaks nothing with no mounts,
+and serves the host's `/etc/passwd` once `$essential` is mounted.
+
+Note that a single file mount (`/etc/resolv.conf`) pins the file as it was at start: if
+the host replaces it (NetworkManager, systemd-resolved), the service sees the change after
+a restart.
+
+Security notes:
+
+- **Why not root.** Root inside could undo the jail: remount read-only mounts writable,
+  create a device node for the host disk, write `/proc/sys/kernel/core_pattern` (the host
+  kernel then runs a program of its choice as root), or rewrite the host's processmaster
+  binary through `/proc/1/exe` (the jail's init is a fork of the daemon; compare runc
+  CVE-2019-5736). A non-root user can do none of these.
+- **No leaked descriptors.** Every descriptor the daemon opens while preparing the jail is
+  close-on-exec, and the helpers close everything from fd 3 up before forking, so no host
+  directory handle reaches the service (compare runc CVE-2024-21626).
+- **Kernel bugs are not covered.** A kernel privilege escalation reachable by any user
+  (Dirty COW CVE-2016-5195, Dirty Pipe CVE-2022-0847, which wrote into read-only files)
+  works from inside the jail as well, as it does from a container without seccomp. Keep the
+  kernel patched; set `user.max_user_namespaces=0` if nothing on the host needs
+  unprivileged user namespaces.
+
+Limits:
+
+- The jail isolates the filesystem and processes. The network is the host's; there is no
+  user-namespace remapping.
+- Absolute host paths in `start_command`, environment values or config files must be the
+  paths as seen inside (`/opt/myapp/bin/x` becomes `/bin/x` or `./bin/x`). Logs are written by the
+  daemon from the host side, so `logs:` paths are unaffected.
+- No `/dev/shm`, `/dev/tty` or `/dev/pts`: POSIX shared memory and named semaphores
+  (`shm_open`, `sem_open`, Python `multiprocessing` locks) fail. `/dev` is reserved, so
+  `jail_mounts` cannot add them.
+- No seccomp filter: system calls are not restricted beyond what a non-root user may do.
+- Not for container services (they have their own isolation).
+
 ## Container services (podman)
 
 A service can run an OCI image (anything from Docker Hub or another registry) instead

@@ -290,7 +290,16 @@ pub(super) fn spawn_launcher_child(cfg: &MasterConfig, def: &AppDefinition) -> a
             if fs::read_to_string(&oom_group).is_ok_and(|v| v.trim() == "1") {
                 let _ = fs::write(&oom_group, "0\n");
             }
-            build_launch_params_for_app(cfg, def, &argv, Some(def.application.clone()))?
+            let mut lp = build_launch_params_for_app(cfg, def, &argv, Some(def.application.clone()))?;
+            if let Some(spec) = &def.jail {
+                let (plan, notes) = crate::pm::jail::prepare(&def.working_directory, spec)
+                    .with_context(|| format!("jail for {} (refuse to start)", def.application))?;
+                for n in notes {
+                    pm_event("jail", Some(&def.application), n);
+                }
+                lp.jail = Some(std::sync::Arc::new(crate::pm::jail::Launch::New(plan)));
+            }
+            lp
         }
         Some(spec) => podman::container_launch_params(cfg, def, spec)?,
     };
@@ -713,7 +722,14 @@ pub(super) fn run_stop_command_in_context(
 ) -> anyhow::Result<std::process::ExitStatus> {
     // Run stop_command in the *same* app cgroup: on timeout/escalation we want `cgroup.kill`
     // to kill everything, including a stuck stop helper.
-    let lp = build_launch_params_for_app(cfg, def, argv, Some(format!("{name}.stop")))?;
+    let mut lp = build_launch_params_for_app(cfg, def, argv, Some(format!("{name}.stop")))?;
+    // A jailed service's stop_command runs inside its running jail: same files, same
+    // PIDs (so `kill $(cat app.pid)` works).
+    if def.jail.is_some() {
+        let plan = crate::pm::jail::enter_plan(&lp.cgroup_dir)
+            .with_context(|| format!("stop_command for {}", def.application))?;
+        lp.jail = Some(std::sync::Arc::new(crate::pm::jail::Launch::Enter(plan)));
+    }
 
     let mut cmd = cgroup::build_command(&lp)?;
     // Stop command output:

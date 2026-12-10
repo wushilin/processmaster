@@ -38,6 +38,14 @@ process:
   user: null
   group: null
 
+  # Optional jail: the working directory becomes "/" (pivot_root, private mount and PID
+  # namespaces). Requires a non-root `user`. Paths in start_command are then as seen inside.
+  # jail: true
+  # jail_mounts:                     # optional; omit to mount nothing extra
+  #   - $essential                   # /usr /bin /sbin /lib /lib64 /etc, read-only
+  #   - /opt/jdk                     # host path at the same path, read-only
+  #   - { source: /xfsdata/data, target: /mydata, writable: true }
+
   # Environment variables.
   # Values can be literal strings or indirections like:
   # - "@file:///path/to/secret"

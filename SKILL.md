@@ -68,6 +68,9 @@ process:
   stop_grace_period_ms: 5000        # then escalates to cgroup.kill
   user: appuser                     # optional; daemon (root) setuids the child
   group: appgroup
+  # jail: true                      # optional: workdir becomes "/" (needs non-root user);
+  # jail_mounts: [$essential, {source: /data, target: /data, writable: true}]
+  #                                 # see README "Jails"; paths in start_command are then in-jail
   environment:                      # map form; list form [{name, value}] also accepted
     DB_PASSWORD: "@file:///etc/myapp/db_password"   # also @base64://..., @hex://..., or literal
     PORT: 8080                      # ints/bools taken as text; quote decimals ("1.10")

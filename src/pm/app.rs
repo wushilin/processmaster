@@ -347,6 +347,10 @@ pub struct AppDefinition {
     #[serde(default)]
     pub container: Option<crate::pm::container::ContainerSpec>,
 
+    /// Set for jailed services (`process.jail: true`).
+    #[serde(default)]
+    pub jail: Option<crate::pm::jail::JailSpec>,
+
     #[serde(skip)]
     pub source_file: Option<PathBuf>,
 
@@ -633,6 +637,12 @@ pub(crate) struct ProcessSection {
     /// See `AppDefinition::inherit_environment`.
     #[serde(default)]
     inherit_environment: bool,
+    /// Run in a jail: the working directory becomes `/` (see `crate::pm::jail`).
+    #[serde(default)]
+    jail: bool,
+    /// Host paths visible in the jail (`$essential`, `/path`, or `{source, target, writable}`).
+    #[serde(default)]
+    jail_mounts: Option<crate::pm::jail::JailMountsYaml>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1153,6 +1163,7 @@ impl AppConfigFile {
         if let Some(n) = resources.max_pids {
             anyhow::ensure!(n >= 1, "service {application}: resources.max_pids must be at least 1");
         }
+        let jail = crate::pm::jail::lower(&application, process.jail, process.jail_mounts, process.user.as_deref())?;
         if let Some(g) = process.stop_grace_period_ms {
             anyhow::ensure!(
                 g <= MAX_DURATION_MS,
@@ -1197,6 +1208,7 @@ impl AppConfigFile {
             schedule_max_time_per_run_ms,
             provisioning,
             container,
+            jail,
             source_file,
             source_mtime_ms: None,
         })

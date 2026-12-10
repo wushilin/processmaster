@@ -563,6 +563,8 @@ pub(crate) struct LaunchParams {
     pub(crate) resources: Resources,
     /// Child of `cgroup_dir` the process joins (default `run`).
     pub(crate) leaf: String,
+    /// Run inside a jail (a new one, or the running one of the service).
+    pub(crate) jail: Option<std::sync::Arc<crate::pm::jail::Launch>>,
 }
 
 impl LaunchParams {
@@ -578,6 +580,7 @@ impl LaunchParams {
             inherit_environment: false,
             resources: Resources::default(),
             leaf: "run".to_string(),
+            jail: None,
         }
     }
 }
@@ -864,6 +867,16 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
     // it between fork and exec in a multi-threaded process can deadlock the child
     // forever on a lock held by a thread that does not exist post-fork.
     let creds = resolve_credentials(p.user.as_deref(), p.group.as_deref())?;
+    // A jail is only a boundary for an unprivileged process (load-time validation
+    // refuses root by name; this also catches a uid-0 alias).
+    if p.jail.is_some() {
+        anyhow::ensure!(nix::unistd::geteuid().is_root(), "a jail needs processmaster to run as root");
+        anyhow::ensure!(
+            creds.as_ref().is_some_and(|c| c.uid != 0 && c.gid != 0),
+            "a jailed service must run as a non-root user and group"
+        );
+    }
+    let jail = p.jail.clone();
 
     // Preflight in parent: ensure we can at least open cgroup.procs for write.
     // This does NOT move the parent into the cgroup (only writing a pid would).
@@ -877,7 +890,9 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
     // Child-side setup order:
     // - detach from processmaster's controlling terminal (setsid)
     // - attach to cgroup (requires only write access to cgroup.procs)
+    // - jailed: enter the jail (namespaces, mounts, pivot_root; see crate::pm::jail)
     // - optionally drop gid/uid
+    // - jailed: no_new_privs
     // - then exec
     unsafe {
         cmd.pre_exec(move || {
@@ -889,6 +904,12 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
             // the raw OS error code. The parent only reliably receives errno from pre_exec failures.
             let mut f = std::fs::OpenOptions::new().write(true).open(&cgroup_procs)?;
             f.write_all(b"0\n")?;
+            drop(f);
+
+            // Returns only in the process that execs the service, inside the jail.
+            if let Some(j) = jail.as_deref() {
+                j.enter()?;
+            }
 
             // Drop privileges if requested. Everything below is a bare syscall: no
             // allocation, no locks, no NSS. Errors return the raw errno so the parent
@@ -918,6 +939,10 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
                 {
                     return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
                 }
+            }
+            // setuid binaries inside the jail must not regain privileges.
+            if jail.is_some() && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });

@@ -368,6 +368,7 @@ pub(super) fn build_auto_service_def(
         schedule_max_time_per_run_ms: None,
         provisioning: vec![],
         container: None,
+        jail: None,
         source_file: Some(source_file),
         source_mtime_ms,
     })
