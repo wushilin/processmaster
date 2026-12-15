@@ -512,7 +512,7 @@ What the service sees:
 | `jail_mounts` entries | Host paths, **read-only** unless `writable: true` |
 | `/proc` | Its own: the service is in its own PID namespace and sees only its own processes |
 | `/dev` | `null`, `zero`, `full`, `random`, `urandom` and the `fd`/`stdin`/`stdout`/`stderr` links, read-only |
-| `/tmp` | `<working_directory>/tmp`, **emptied before every start** |
+| `/tmp` | `<working_directory>/tmp`, **emptied before every start** (a `tmp/` that was there before the first jailed start is kept aside as `tmp.pm-kept-<number>`, never deleted) |
 | Anything else (`/home`, `/root`, `/var`, `/run`, other services) | Not there |
 
 `jail_mounts` entries:
@@ -565,6 +565,15 @@ How it works, and what it guarantees:
   created; the daemon never creates, `chmod`s or `chown`s it by name, so the service cannot
   swap another directory in to have root change it. Not being world-writable, other host
   users cannot put files in it either.
+- Only a `tmp/` the jail created is ever deleted: the jail's init marks it with a
+  `trusted.pm-jail-tmp` extended attribute, which only root can set, change, remove or
+  see. A `tmp/` without it (one that existed before the first jailed start, or one the
+  service replaced) is renamed to `tmp.pm-kept-<number>` and left alone, with a log line.
+  On a filesystem without extended attributes nothing can be marked, and any `tmp/`
+  there counts as the jail's.
+- One jail per working directory: the start takes an exclusive `flock` on the working
+  directory, held by `pm-jail` while the jail runs. A second jailed service with the same
+  working directory is refused at start instead of deleting the first one's `/tmp`.
 - The previous run's `tmp/` is renamed to `.pm-tmp-old-<number>` and deleted in the
   background by `rm -rf` running **as the service user** at the lowest CPU priority, not by
   the daemon: the service decides what is in it (an arbitrarily deep tree, files it keeps
@@ -671,7 +680,8 @@ Limits:
 - No seccomp filter: system calls are not restricted beyond what a non-root user may do.
 - File capabilities do not work in a jail: `no_new_privs` stops `execve` from granting them,
   so a binary given `cap_net_bind_service` (`add_net_bind_capability`) cannot bind ports
-  below 1024 when jailed. Use `net_bind_service: true` instead (see above;
+  below 1024 when jailed; a jailed service with `add_net_bind_capability` is refused when
+  the config loads. Use `net_bind_service: true` instead (see above;
   `jail_net_bind_service_allows_privileged_ports_and_nothing_else` tests it).
 - Not for container services (they have their own isolation).
 

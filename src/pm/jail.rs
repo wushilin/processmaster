@@ -43,6 +43,11 @@ const RESERVED: &[&str] = &["/proc", "/dev", "/tmp"];
 
 /// Prefix of the renamed-away `/tmp` of a previous run, deleted in the background.
 const OLD_TMP_PREFIX: &str = ".pm-tmp-old-";
+/// A `tmp` the jail did not create (no [`TMP_MARK`]) is renamed to this and kept.
+const KEPT_TMP_PREFIX: &str = "tmp.pm-kept-";
+/// Set by the jail's init on the `tmp` it creates. A `trusted.*` attribute: only root
+/// can set, change or remove it (or even see it), so the service cannot forge it.
+const TMP_MARK: &std::ffi::CStr = c"trusted.pm-jail-tmp";
 
 // ---- configuration ---------------------------------------------------------------------
 
@@ -265,6 +270,9 @@ pub(crate) struct ChildPlan {
     _pins: Vec<OwnedFd>,
     /// The service's uid/gid: owner of the jail's fresh `/tmp`.
     owner: (u32, u32),
+    /// `flock`ed working directory: one jail per working directory at a time. Kept
+    /// open by `pm-jail` for the life of the jail.
+    lock: OwnedFd,
 }
 
 /// Enter the namespaces of a running jail (for `stop_command`).
@@ -314,6 +322,19 @@ pub(crate) fn prepare(workdir: &Path, spec: &JailSpec, owner: (u32, u32)) -> any
         "jail: working directory {} is a system directory (/, /proc, /sys, /dev, /run, a top-level host directory such as /var or /home, or a kernel filesystem); use a dedicated directory",
         workdir.display()
     );
+    // Before changing anything: another jail on this working directory (two services
+    // sharing it) would have its live /tmp moved away and deleted by this start.
+    let lock = safefs::openat(&wd, OsStr::new("."), libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    // SAFETY: valid fd.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = io::Error::last_os_error();
+        anyhow::ensure!(
+            e.raw_os_error() != Some(libc::EWOULDBLOCK),
+            "jail: working directory {} is in use by another running jail (two jailed services cannot share a working directory), or locked by a process of the service user",
+            workdir.display()
+        );
+        return Err(e).context("jail: lock the working directory");
+    }
     let mut notes = vec![];
     let mut binds = vec![];
     let mut pins: Vec<OwnedFd> = vec![];
@@ -418,10 +439,10 @@ pub(crate) fn prepare(workdir: &Path, spec: &JailSpec, owner: (u32, u32)) -> any
     for d in ["proc", "dev"] {
         make_mount_point(&wd, Path::new(d), true, false).with_context(|| format!("jail: mount point /{d}"))?;
     }
-    reset_tmp(workdir, &wd, owner).context("jail: reset /tmp")?;
+    notes.extend(reset_tmp(workdir, &wd, owner).context("jail: reset /tmp")?);
 
     pins.push(wd);
-    Ok((ChildPlan { workdir: cstr(workdir.as_os_str().as_bytes())?, workdir_id: wd_id, binds, _pins: pins, owner }, notes))
+    Ok((ChildPlan { workdir: cstr(workdir.as_os_str().as_bytes())?, workdir_id: wd_id, binds, _pins: pins, owner, lock }, notes))
 }
 
 /// Top-level host directories (and the usual tmp directories): the jail's start would
@@ -548,17 +569,48 @@ fn make_mount_point(wd: &OwnedFd, rel: &Path, dir: bool, builtin: bool) -> anyho
 /// recursive delete in the daemon overflows its stack) or keep changing while it is
 /// deleted. As the service user, the worst it can make `rm` do is delete what it could
 /// delete itself. The empty top directory (root-owned) is removed by the daemon after.
-fn reset_tmp(workdir: &Path, wd: &OwnedFd, owner: (u32, u32)) -> anyhow::Result<()> {
+///
+/// Only a `tmp` the jail created (it carries [`TMP_MARK`]) is deleted. Anything else
+/// there (the first start in a directory that already had a `tmp/`, or a regular file)
+/// is renamed to `tmp.pm-kept-<number>` and kept; a symlink is removed (not followed).
+fn reset_tmp(workdir: &Path, wd: &OwnedFd, owner: (u32, u32)) -> anyhow::Result<Option<String>> {
     let tmp = OsStr::new("tmp");
+    let mut note = None;
     if let Some(st) = safefs::lstat_at(wd, tmp)? {
-        if safefs::is_dir_mode(st.st_mode) {
+        if safefs::is_lnk_mode(st.st_mode) {
+            unlinkat(wd, tmp, false)?;
+        } else if safefs::is_dir_mode(st.st_mode) && is_jail_tmp(wd)? {
             let old = OsString::from(format!("{OLD_TMP_PREFIX}{}", unique_suffix()));
             renameat(wd, tmp, &old)?;
         } else {
-            unlinkat(wd, tmp, false)?;
+            let kept = OsString::from(format!("{KEPT_TMP_PREFIX}{}", unique_suffix()));
+            renameat(wd, tmp, &kept)?;
+            note = Some(format!(
+                "jail: {}/tmp was not created by a jail; kept as {} (the jail's /tmp starts empty)",
+                workdir.display(),
+                kept.to_string_lossy()
+            ));
         }
     }
-    start_tmp_cleaner(workdir, wd, owner)
+    start_tmp_cleaner(workdir, wd, owner)?;
+    Ok(note)
+}
+
+/// Does the directory `tmp` in `wd` carry [`TMP_MARK`]? On a filesystem without extended
+/// attributes the jail cannot mark it, so every `tmp` there counts as the jail's.
+fn is_jail_tmp(wd: &OwnedFd) -> io::Result<bool> {
+    let d = safefs::openat(wd, OsStr::new("tmp"), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW, 0)?;
+    let mut v = [0u8; 4];
+    // SAFETY: valid fd, NUL-terminated name, buffer of the given size.
+    let r = unsafe { libc::fgetxattr(d.as_raw_fd(), TMP_MARK.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
+    if r >= 0 {
+        return Ok(true);
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(libc::ENOTSUP) => Ok(true),
+        Some(libc::ENODATA) | Some(libc::ERANGE) => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 fn unique_suffix() -> u128 {
@@ -662,24 +714,38 @@ fn remove_as(workdir: &Path, names: &[OsString], owner: (u32, u32)) -> bool {
         .env("PATH", "/usr/bin:/bin")
         .args(["-rf", "--one-file-system", "--"])
         .args(names.iter().map(|n| workdir.join(n)))
-        .uid(owner.0)
-        .gid(owner.1) // std also clears supplementary groups
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // SAFETY: plain syscalls. A huge tree can take minutes of kernel time and I/O, and
-    // `rm` holds a whole directory's entries in memory: bound all three. None of the
-    // daemon's inherited descriptors.
+    // SAFETY: plain syscalls. First, still root: a fresh session keyring instead of the
+    // daemon's (made as root, so the service user's key quota cannot make it fail), then
+    // the switch to the service user, done here rather than with Command::uid, which
+    // would switch before this runs. A huge tree can take minutes of kernel time and
+    // I/O, and `rm` holds a whole directory's entries in memory: bound all three. None
+    // of the daemon's inherited descriptors.
     unsafe {
-        rm.pre_exec(|| {
+        rm.pre_exec(move || {
+            if libc::syscall(libc::SYS_keyctl, 1 as libc::c_long, std::ptr::null::<libc::c_char>()) < 0
+                && *libc::__errno_location() != libc::ENOSYS
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // (Not as a non-root caller, e.g. the unit tests: setgroups needs root.)
+            if (libc::getuid() == 0 && libc::setgroups(0, std::ptr::null()) != 0)
+                || libc::setgid(owner.1) != 0
+                || libc::setuid(owner.0) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getuid() != owner.0 || libc::geteuid() != owner.0 || libc::getgid() != owner.1 || libc::getegid() != owner.1 {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
             libc::setpriority(libc::PRIO_PROCESS, 0, 19);
             const IOPRIO_WHO_PROCESS: libc::c_long = 1;
             const IOPRIO_CLASS_IDLE: libc::c_long = 3;
             libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0 as libc::c_long, IOPRIO_CLASS_IDLE << 13);
             let lim = libc::rlimit { rlim_cur: CLEAN_MEMORY, rlim_max: CLEAN_MEMORY };
             libc::setrlimit(libc::RLIMIT_AS, &lim);
-            // Not the daemon's session keyring (best effort).
-            libc::syscall(libc::SYS_keyctl, 1 as libc::c_long, std::ptr::null::<libc::c_char>());
             cloexec_from(3);
             Ok(())
         });
@@ -874,6 +940,18 @@ fn swapped() -> io::Error {
     io::Error::from_raw_os_error(libc::ESTALE)
 }
 
+/// Close descriptors `from..to` (exclusive).
+unsafe fn close_between(from: libc::c_uint, to: libc::c_uint) {
+    if from >= to {
+        return;
+    }
+    if unsafe { libc::syscall(libc::SYS_close_range, from, to - 1, 0) } != 0 {
+        for f in from..to {
+            unsafe { libc::close(f as libc::c_int) };
+        }
+    }
+}
+
 unsafe fn close_from(fd: libc::c_uint) {
     if unsafe { libc::syscall(libc::SYS_close_range, fd, libc::c_uint::MAX, 0) } != 0 {
         // Kernels before 5.9.
@@ -926,10 +1004,17 @@ fn exit_code(status: libc::c_int) -> libc::c_int {
 /// The host-side process: holds the PID the daemon spawned, ignores stop signals (the
 /// daemon signals every process in the cgroup; the service itself gets them), and exits
 /// with the jail's exit code.
-unsafe fn outer_wait(child: libc::pid_t) -> ! {
+unsafe fn outer_wait(child: libc::pid_t, keep: Option<libc::c_int>) -> ! {
     unsafe {
         set_name(b"pm-jail\0");
-        close_from(3);
+        match keep {
+            // The working-directory lock lives as long as this process.
+            Some(k) if k >= 3 => {
+                close_between(3, k as libc::c_uint);
+                close_from(k as libc::c_uint + 1);
+            }
+            _ => close_from(3),
+        }
         // Every signal a stop_signal can name (and more), but not SIGCHLD (waitpid needs
         // it), SIGKILL/SIGSTOP (cannot) or the synchronous fault signals.
         for s in 1..32 {
@@ -1001,7 +1086,7 @@ impl ChildPlan {
                 return Err(err());
             }
             if pid > 0 {
-                outer_wait(pid);
+                outer_wait(pid, Some(self.lock.as_raw_fd()));
             }
             // PID 1 of the new namespace. Drop the daemon's signal handlers (inherited
             // through fork): with none, stop signals are not delivered to it at all.
@@ -1125,7 +1210,9 @@ impl ChildPlan {
                 && st.st_dev == self.workdir_id.dev
                 && dir_is_empty(t);
             let r = if ours {
-                chk(libc::fchmod(t, 0o700)).and_then(|_| chk(libc::fchown(t, self.owner.0, self.owner.1)))
+                mark_tmp(t)
+                    .and_then(|_| chk(libc::fchmod(t, 0o700)))
+                    .and_then(|_| chk(libc::fchown(t, self.owner.0, self.owner.1)))
             } else {
                 Err(swapped())
             };
@@ -1215,6 +1302,20 @@ impl ChildPlan {
     }
 }
 
+/// Mark the jail's fresh `tmp` as the jail's (see [`reset_tmp`]); a filesystem without
+/// extended attributes is fine (nothing is marked there).
+unsafe fn mark_tmp(t: libc::c_int) -> io::Result<()> {
+    unsafe {
+        if libc::fsetxattr(t, TMP_MARK.as_ptr(), b"1".as_ptr().cast(), 1, 0) != 0 {
+            let e = err();
+            if e.raw_os_error() != Some(libc::ENOTSUP) {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Only "." and ".." in the directory `dir` (read with a stack buffer: no allocation).
 unsafe fn dir_is_empty(dir: libc::c_int) -> bool {
     let mut buf = [0u8; 1024];
@@ -1256,7 +1357,7 @@ impl EnterPlan {
                 return Err(err());
             }
             if pid > 0 {
-                outer_wait(pid);
+                outer_wait(pid, None);
             }
             Ok(())
         }
@@ -1434,6 +1535,7 @@ mod tests {
         let (plan, _) = prepare(&d.join("work"), &ok, me()).unwrap();
         assert_eq!(plan.binds.len(), 2);
         assert!(!d.join("outer/missing.conf").exists());
+        drop(plan); // releases the working-directory lock
 
         let missing = JailSpec {
             mounts: vec![mount(&d.join("outer"), "/cfg", false), mount(&d.join("file"), "/cfg/missing.conf", false)],
@@ -1469,29 +1571,44 @@ mod tests {
     }
 
     #[test]
-    fn prepare_empties_tmp_without_following_links() {
+    fn prepare_keeps_a_tmp_it_did_not_create_and_never_follows_links() {
         let d = scratch("tmp");
         std::fs::create_dir_all(d.join("victim")).unwrap();
         std::fs::write(d.join("victim/keep"), "k").unwrap();
+        // A tmp/ the jail did not create (no mark; a non-root test cannot set one).
         std::fs::create_dir_all(d.join("work/tmp")).unwrap();
         std::fs::write(d.join("work/tmp/old"), "o").unwrap();
-        std::os::unix::fs::symlink(d.join("victim"), d.join("work/tmp/link")).unwrap();
-        prepare(&d.join("work"), &JailSpec::default(), me()).unwrap();
+        let (_, notes) = prepare(&d.join("work"), &JailSpec::default(), me()).unwrap();
         assert!(!d.join("work/tmp").exists(), "moved away; the jail creates a fresh one");
-        for _ in 0..100 {
-            let left = std::fs::read_dir(d.join("work")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(OLD_TMP_PREFIX));
-            if !left {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(d.join("victim/keep").exists());
+        let kept: Vec<_> = std::fs::read_dir(d.join("work"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(KEPT_TMP_PREFIX))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].path().join("old").exists(), "kept with its contents");
+        assert!(notes.iter().any(|n| n.contains("kept as")), "{notes:?}");
 
         // tmp replaced by a symlink: the link is removed, its target untouched.
         std::os::unix::fs::symlink(d.join("victim"), d.join("work/tmp")).unwrap();
         prepare(&d.join("work"), &JailSpec::default(), me()).unwrap();
         assert!(std::fs::symlink_metadata(d.join("work/tmp")).is_err());
         assert!(d.join("victim/keep").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// While one jail's plan (later: its pm-jail) holds the working directory, a second
+    /// jail on it is refused before it changes anything.
+    #[test]
+    fn one_jail_per_working_directory() {
+        let d = scratch("lock");
+        let first = prepare(&d.join("work"), &JailSpec::default(), me()).unwrap();
+        std::fs::create_dir(d.join("work/tmp")).unwrap();
+        let e = prepare(&d.join("work"), &JailSpec::default(), me()).err().expect("second jail must be refused");
+        assert!(format!("{e:#}").contains("in use by another running jail"), "{e:#}");
+        assert!(d.join("work/tmp").exists(), "the refused start must not touch tmp");
+        drop(first);
+        prepare(&d.join("work"), &JailSpec::default(), me()).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1550,8 +1667,9 @@ mod tests {
     #[test]
     fn prepare_deletes_an_arbitrarily_deep_old_tmp() {
         let d = scratch("deep");
-        std::fs::create_dir_all(d.join("work/tmp")).unwrap();
-        let mut cur = safefs::open_dir_safely(&d.join("work/tmp"), false).unwrap();
+        let old = d.join(format!("work/{OLD_TMP_PREFIX}1"));
+        std::fs::create_dir_all(&old).unwrap();
+        let mut cur = safefs::open_dir_safely(&old, false).unwrap();
         for _ in 0..10_000 {
             safefs::mkdirat(&cur, OsStr::new("d"), 0o755).unwrap();
             cur = safefs::open_subdir_nofollow(&cur, OsStr::new("d")).unwrap();
@@ -1587,7 +1705,7 @@ mod tests {
         for i in 0..3000 {
             std::fs::create_dir(w.join(format!("{OLD_TMP_PREFIX}{i}{}", "a".repeat(200)))).unwrap();
         }
-        std::fs::create_dir_all(w.join("tmp/sub")).unwrap();
+        std::fs::create_dir_all(w.join(format!("{OLD_TMP_PREFIX}1/sub"))).unwrap();
         prepare(&w, &JailSpec::default(), me()).unwrap();
         let real_left = || std::fs::read_dir(&w).unwrap().flatten().any(|e| is_old_tmp_name(&e.file_name()));
         let gone = (0..200).any(|_| {

@@ -1172,6 +1172,11 @@ impl AppConfigFile {
             anyhow::ensure!(n >= 1, "service {application}: resources.max_pids must be at least 1");
         }
         let jail = crate::pm::jail::lower(&application, process.jail, process.jail_mounts, process.user.as_deref())?;
+        if jail.is_some() && provisioning.iter().any(|p| p.add_net_bind_capability) {
+            anyhow::bail!(
+                "service {application}: provisioning.add_net_bind_capability has no effect in a jail (file capabilities are ignored there); use process.net_bind_service: true"
+            );
+        }
         if process.net_bind_service {
             anyhow::ensure!(
                 !matches!(process.user.as_deref().map(str::trim), None | Some("") | Some("root") | Some("0")),
@@ -1657,6 +1662,14 @@ process:
         }
         let err = parse_auto("application: web\nprocess:\n  environment: FOO=bar\n").unwrap_err();
         assert!(format!("{err:#}").contains("must be a map"), "{err:#}");
+    }
+
+    #[test]
+    fn file_capability_is_refused_for_a_jailed_service() {
+        let y = "application: web\nprocess:\n  start_command: [./srv]\n  user: nobody\n  jail: true\nprovisioning:\n  - path: ./srv\n    add_net_bind_capability: true\n";
+        let err = parse_auto(y).unwrap_err();
+        assert!(format!("{err:#}").contains("net_bind_service"), "{err:#}");
+        assert!(parse_auto(&y.replace("  jail: true\n", "")).is_ok());
     }
 
     #[test]

@@ -293,6 +293,8 @@ pub(super) fn spawn_launcher_child(cfg: &MasterConfig, def: &AppDefinition) -> a
             let mut lp = build_launch_params_for_app(cfg, def, &argv, Some(def.application.clone()))?;
             lp.net_bind_service = def.net_bind_service;
             if let Some(spec) = &def.jail {
+                // Before prepare changes anything in the working directory.
+                anyhow::ensure!(geteuid().is_root(), "jail for {}: processmaster must run as root", def.application);
                 let owner = cgroup::service_ids(def.user.as_deref(), def.group.as_deref())?
                     .ok_or_else(|| anyhow::anyhow!("jail for {}: no service user", def.application))?;
                 let (plan, notes) = crate::pm::jail::prepare(&def.working_directory, spec, owner)

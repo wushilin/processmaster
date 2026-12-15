@@ -711,8 +711,9 @@ fn jail_with_essential_runs_dynamically_linked_programs() {
     assert!(out.lines().any(|l| l == uid.to_string()), "{out}");
 }
 
-/// /tmp is `<working_directory>/tmp`, emptied before every start. A symlink the
-/// service left there is removed, not followed.
+/// /tmp is `<working_directory>/tmp`, emptied before every start. A `tmp/` the jail did
+/// not create is kept aside, not deleted; a symlink the service left in /tmp is not
+/// followed when the old one is deleted.
 #[test]
 #[ignore = "needs root + cgroup v2"]
 fn jail_tmp_is_emptied_on_every_start_without_following_symlinks() {
@@ -736,6 +737,14 @@ fn jail_tmp_is_emptied_on_every_start_without_following_symlinks() {
     let out = h.probe_output();
     assert_eq!(result(&out, "ls /tmp"), "", "{out}");
     assert_eq!(result(&out, "write /tmp/marker"), "ok");
+    // The tmp/ from before the first jailed start was not the jail's: kept, not deleted.
+    let kept: Vec<_> = std::fs::read_dir(h.work())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("tmp.pm-kept-"))
+        .collect();
+    assert_eq!(kept.len(), 1, "{:?}", std::fs::read_dir(h.work()).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>());
+    assert!(kept[0].path().join("old.txt").exists());
 
     // Second run: the marker from the first is gone.
     std::fs::remove_file(h.work().join("logs/stdout.log")).unwrap();
@@ -1029,6 +1038,24 @@ fn jail_tmp_is_private_to_the_service_user_even_in_a_setgid_workdir() {
     }));
     let out = h.probe_output();
     assert_eq!(result(&out, "mode /tmp"), format!("700 uid={}", nobody().0), "{out}");
+}
+
+/// A running jail holds its working directory (so a second jailed service on the same
+/// directory is refused instead of deleting this one's /tmp), and lets go when it stops.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_holds_its_working_directory_while_it_runs() {
+    use std::os::fd::AsRawFd as _;
+    let h = Harness::start(Service::jailed_probe(&["echo:END", "sleep:60"], "").setup(install_probe));
+    h.probe_output();
+    let try_lock = || {
+        let f = std::fs::File::open(h.work()).unwrap();
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    };
+    assert!(!try_lock(), "the running jail must hold the working directory");
+    let _ = rpc::client_call(&h.sock, Request::Stop { name: APP.to_string() });
+    h.wait_for("the jail to stop", Duration::from_secs(20), || h.status().pids.is_empty());
+    assert!(try_lock(), "released once the jail is gone");
 }
 
 /// A free port below 1024 (bound and released by the test, as root).
