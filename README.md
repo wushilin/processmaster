@@ -481,7 +481,9 @@ file:
 Either way it is the same capability with the same reach: the network is the host's, so the
 service may bind **any** free port below 1024, not only its own. A program that drops
 capabilities after binding (many servers do) gives it up; processmaster cannot make it.
-`stop_command` does not get it.
+`stop_command` does not get it. processmaster must itself hold the capability (it does as
+root, unless its systemd unit narrows `CapabilityBoundingSet`); otherwise the start is
+refused with a message saying so.
 
 ## Jails (`process.jail`)
 
@@ -535,7 +537,9 @@ Rules, checked when the definition loads (`pmctl update`):
 
 Checked again at every start (a failed check refuses the start):
 
-- The working directory cannot be `/`, `/proc`, `/sys`, `/dev` or `/run`.
+- The working directory cannot be `/`, `/proc`, `/sys`, `/dev`, `/run`, or a top-level host
+  directory (`/usr`, `/etc`, `/var`, `/home`, `/opt`, `/srv`, `/tmp`, `/var/tmp`, ...): the
+  start moves the directory's `tmp/` away and deletes it, and creates `proc/` and `dev/` in it.
 - A source cannot be one of those (compared by inode, so a symlink or bind mount to them
   is caught too), a kernel filesystem (proc, sysfs, cgroup, ...), or a directory that
   contains the working directory (`/srv` for a jail in `/srv/myapp` would expose the jail
@@ -566,7 +570,8 @@ How it works, and what it guarantees:
   the daemon: the service decides what is in it (an arbitrarily deep tree, files it keeps
   adding), so the deletion can only remove what the service user could remove anyway.
   At most one cleaner runs per service, in batches of 16 with a 10-minute limit each, and
-  only names the daemon generated are touched. Copies it cannot delete (files put there by
+  only names of the generated form (`.pm-tmp-old-` and digits) are touched; one the
+  service made up itself is deleted too, as the service user, which it could do anyway. Copies it cannot delete (files put there by
   root, or a directory the service made unreadable with `chmod 000`) are logged, skipped,
   and stay until removed by hand; they do not stop the others from being deleted. The
   cleaner runs outside the service's cgroup (a process there would count as the service
@@ -633,6 +638,11 @@ Security notes:
   `kmem` have no devices in the jail's `/dev`, `docker` has no socket unless you mount the
   directory holding it, e.g. `/run/docker`; a socket file itself cannot be a source), but
   group permissions on mounted paths apply as usual.
+- **One user per jailed service.** The jail separates files, processes and IPC, but not
+  what the kernel keeps per user: processes of the same user, jailed or not, share its
+  user keyring (`@u`) and per-user limits (number of processes, keys, inotify watches,
+  message queues), and can signal or trace each other where they can see each other
+  (another jail's processes are invisible; host processes of that user are not).
 - **Prefer a root-owned working directory.** If the service user owns the working
   directory, it can replace the `$essential` symlinks (`bin`, `lib64`, ...) with its own
   directories; the next start then skips those mounts, and `stop_command` runs the

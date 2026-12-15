@@ -310,8 +310,8 @@ pub(crate) fn prepare(workdir: &Path, spec: &JailSpec, owner: (u32, u32)) -> any
         || forbidden.ids.contains(&wd_id)
         || forbidden.check(&wd, &wd_st, true).is_err();
     anyhow::ensure!(
-        !system,
-        "jail: working directory {} is a system directory (/, /proc, /sys, /dev, /run, a kernel filesystem); use a dedicated directory",
+        !system && !is_host_directory(wd_id),
+        "jail: working directory {} is a system directory (/, /proc, /sys, /dev, /run, a top-level host directory such as /var or /home, or a kernel filesystem); use a dedicated directory",
         workdir.display()
     );
     let mut notes = vec![];
@@ -424,6 +424,18 @@ pub(crate) fn prepare(workdir: &Path, spec: &JailSpec, owner: (u32, u32)) -> any
     Ok((ChildPlan { workdir: cstr(workdir.as_os_str().as_bytes())?, workdir_id: wd_id, binds, _pins: pins, owner }, notes))
 }
 
+/// Top-level host directories (and the usual tmp directories): the jail's start would
+/// move their `tmp` away and delete it, and create `proc/` and `dev/` in them.
+const HOST_DIRS: &[&str] = &[
+    "/bin", "/boot", "/etc", "/home", "/lib", "/lib32", "/lib64", "/media", "/mnt", "/opt", "/root", "/sbin", "/srv",
+    "/tmp", "/usr", "/usr/local", "/var", "/var/tmp", "/var/lib", "/var/log",
+];
+
+fn is_host_directory(id: FileId) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    HOST_DIRS.iter().any(|p| std::fs::metadata(p).is_ok_and(|md| FileId { dev: md.dev(), ino: md.ino() } == id))
+}
+
 /// What may never be mounted into a jail, nor be its root: `/`, `/proc`, `/sys`,
 /// `/dev`, `/run` by inode, kernel filesystems by type, and the working directory's own
 /// ancestors (they contain the jail, other services and more).
@@ -467,7 +479,10 @@ impl Forbidden {
         );
         let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
         // SAFETY: valid fd and out-pointer.
-        if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut sfs) } == 0 {
+        if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut sfs) } != 0 {
+            return Err(io::Error::last_os_error()).context("fstatfs");
+        }
+        {
             // proc, sysfs, devpts, cgroup2, debugfs, securityfs, bpf, tracefs, configfs,
             // cgroup v1, binfmt_misc, efivarfs, selinuxfs, pstore, fusectl (not FUSE itself), hugetlbfs, mqueue
             const KERNEL_FS: &[i64] = &[
@@ -663,6 +678,8 @@ fn remove_as(workdir: &Path, names: &[OsString], owner: (u32, u32)) -> bool {
             libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0 as libc::c_long, IOPRIO_CLASS_IDLE << 13);
             let lim = libc::rlimit { rlim_cur: CLEAN_MEMORY, rlim_max: CLEAN_MEMORY };
             libc::setrlimit(libc::RLIMIT_AS, &lim);
+            // Not the daemon's session keyring (best effort).
+            libc::syscall(libc::SYS_keyctl, 1 as libc::c_long, std::ptr::null::<libc::c_char>());
             cloexec_from(3);
             Ok(())
         });
@@ -1099,11 +1116,19 @@ impl ChildPlan {
                 return Err(err());
             }
             let mut st: libc::stat = std::mem::zeroed();
+            // Empty, too: a root-owned 0700 directory swapped in by rename must not be
+            // handed over with its contents. Mode bits ignore setgid (inherited from a
+            // setgid working directory), which is then cleared.
             let ours = libc::fstat(t, &mut st) == 0
                 && st.st_uid == 0
-                && st.st_mode & 0o7777 == 0o700
-                && st.st_dev == self.workdir_id.dev;
-            let r = if ours { chk(libc::fchown(t, self.owner.0, self.owner.1)) } else { Err(swapped()) };
+                && st.st_mode & 0o5777 == 0o700
+                && st.st_dev == self.workdir_id.dev
+                && dir_is_empty(t);
+            let r = if ours {
+                chk(libc::fchmod(t, 0o700)).and_then(|_| chk(libc::fchown(t, self.owner.0, self.owner.1)))
+            } else {
+                Err(swapped())
+            };
             libc::close(t);
             r
         }
@@ -1482,6 +1507,18 @@ mod tests {
     fn prepare_refuses_a_system_directory_as_the_jail_root() {
         let e = prepare(Path::new("/"), &JailSpec::default(), me()).err().expect("must refuse /");
         assert!(format!("{e:#}").contains("system directory"), "{e:#}");
+    }
+
+    #[test]
+    fn prepare_refuses_top_level_host_directories_as_the_jail_root() {
+        // /usr: not writable for a non-root test run, so nothing changes even if the
+        // check were missing.
+        let e = prepare(Path::new("/usr"), &JailSpec::default(), me()).err().expect("must refuse /usr");
+        assert!(format!("{e:#}").contains("system directory"), "{e:#}");
+        use std::os::unix::fs::MetadataExt as _;
+        let id = |p: &str| std::fs::metadata(p).map(|m| FileId { dev: m.dev(), ino: m.ino() }).unwrap();
+        assert!(is_host_directory(id("/var")));
+        assert!(!is_host_directory(id(scratch("hostdir").join("work").to_str().unwrap())));
     }
 
     #[test]

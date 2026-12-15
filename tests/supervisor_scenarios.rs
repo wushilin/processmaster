@@ -1016,6 +1016,21 @@ fn jail_has_its_own_ipc_and_uts_namespaces() {
     assert_eq!(result(&out, "readlink /proc/self/ns/net"), host("net"), "{out}");
 }
 
+/// The jail's /tmp belongs to the service user, mode 0700, and a setgid working
+/// directory (whose new subdirectories inherit setgid) does not stop the start.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_tmp_is_private_to_the_service_user_even_in_a_setgid_workdir() {
+    let ops = ["mode:/tmp", "echo:END"];
+    let h = Harness::start(Service::jailed_probe(&ops, "").setup(|dir| {
+        use std::os::unix::fs::PermissionsExt as _;
+        install_probe(dir);
+        std::fs::set_permissions(dir.join("work"), std::fs::Permissions::from_mode(0o2755)).unwrap();
+    }));
+    let out = h.probe_output();
+    assert_eq!(result(&out, "mode /tmp"), format!("700 uid={}", nobody().0), "{out}");
+}
+
 /// A free port below 1024 (bound and released by the test, as root).
 fn free_privileged_port() -> u16 {
     (600..1000)

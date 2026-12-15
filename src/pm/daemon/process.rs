@@ -318,9 +318,9 @@ pub(super) fn spawn_launcher_child(cfg: &MasterConfig, def: &AppDefinition) -> a
     // not close fd 0, so without this a daemon started from a terminal leaks that
     // terminal to every supervised service.
     cmd.stdin(Stdio::null());
-    let spawned = spawn_watchdog(&lp.cgroup_dir, Instant::now() + START_SPAWN_LIMIT, &def.application, "start", "the service");
+    let watch = spawn_watchdog(&lp.cgroup_dir, Instant::now() + START_SPAWN_LIMIT, &def.application, "start", "the service");
     let spawn = cmd.spawn();
-    spawned.store(true, std::sync::atomic::Ordering::Release);
+    watch.spawned();
     let mut child = match spawn {
         Ok(c) => c,
         Err(e) => {
@@ -724,33 +724,49 @@ const START_SPAWN_LIMIT: Duration = Duration::from_secs(60);
 
 /// spawn() blocks until the child has exec'd, and the child runs as the service user for
 /// a few syscalls before that, so another process of that user can SIGSTOP it there and
-/// hang the caller. Kill the cgroup at `deadline` unless the returned flag was set
-/// (spawn returned) by then; SIGKILL ends a stopped child too.
-fn spawn_watchdog(
-    cgroup_dir: &Path,
-    deadline: Instant,
-    app: &str,
-    component: &'static str,
-    what: &'static str,
-) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-    let spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = spawned.clone();
+/// hang the caller. Kill the cgroup at `deadline` unless [`SpawnWatch::spawned`] was
+/// called by then; SIGKILL ends a stopped child too.
+struct SpawnWatch(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+const WATCH_PENDING: u8 = 0;
+const WATCH_SPAWNED: u8 = 1;
+const WATCH_KILLING: u8 = 2;
+
+impl SpawnWatch {
+    /// spawn() returned. Exactly one of this and the watchdog's kill wins, so a service
+    /// whose spawn returned first is never killed by the watchdog.
+    fn spawned(&self) {
+        use std::sync::atomic::Ordering::AcqRel;
+        let _ = self.0.compare_exchange(WATCH_PENDING, WATCH_SPAWNED, AcqRel, std::sync::atomic::Ordering::Acquire);
+    }
+}
+
+fn spawn_watchdog(cgroup_dir: &Path, deadline: Instant, app: &str, component: &'static str, what: &'static str) -> SpawnWatch {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(WATCH_PENDING));
+    let flag = state.clone();
     let kill = cgroup_dir.join("cgroup.kill");
-    let app = app.to_string();
-    std::thread::spawn(move || {
+    let app_name = app.to_string();
+    let app = app_name.clone();
+    let started = std::thread::Builder::new().name("pm-spawn-watch".into()).spawn(move || {
         while Instant::now() < deadline {
-            if flag.load(std::sync::atomic::Ordering::Acquire) {
+            if flag.load(Acquire) != WATCH_PENDING {
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        if !flag.load(std::sync::atomic::Ordering::Acquire) {
+        if flag.compare_exchange(WATCH_PENDING, WATCH_KILLING, AcqRel, Acquire).is_ok() {
             pm_event(component, Some(&app), format!("{what} did not start by the deadline; killing the cgroup"));
             let _ = fs::write(&kill, "1\n");
         }
     });
-    spawned
+    if let Err(e) = started {
+        // Without a watchdog the spawn is merely unguarded, as it was before.
+        pm_event(component, Some(&app_name), format!("cannot start the spawn watchdog: {e}"));
+    }
+    SpawnWatch(state)
 }
+
 
 pub(super) fn run_stop_command_in_context(
     cfg: &MasterConfig,
@@ -789,9 +805,9 @@ pub(super) fn run_stop_command_in_context(
         cmd.stderr(Stdio::null());
     }
 
-    let spawned = spawn_watchdog(&lp.cgroup_dir, stop_deadline, &def.application, "stop", "stop_command");
+    let watch = spawn_watchdog(&lp.cgroup_dir, stop_deadline, &def.application, "stop", "stop_command");
     let spawn = cmd.spawn();
-    spawned.store(true, std::sync::atomic::Ordering::Release);
+    watch.spawned();
     let mut child = spawn.with_context(|| format!("spawn stop_command app={}", def.application))?;
     if let (Some(p), Some(s)) = (stdout_path, child.stdout.take()) {
         spawn_log_pump_stdout_async(def.clone(), p, s);

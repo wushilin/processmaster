@@ -888,6 +888,10 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
             creds.as_ref().is_some_and(|c| c.uid != 0),
             "net_bind_service needs a non-root service user"
         );
+        anyhow::ensure!(
+            own_capability(CAP_NET_BIND_SERVICE),
+            "net_bind_service: processmaster itself does not have CAP_NET_BIND_SERVICE (permitted and bounding set), so it cannot pass it on; check the unit's CapabilityBoundingSet"
+        );
     }
 
     // Preflight in parent: ensure we can at least open cgroup.procs for write.
@@ -987,6 +991,22 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
     Ok(cmd)
 }
 
+const CAP_NET_BIND_SERVICE: u32 = 10;
+
+/// Is capability `cap` in this process's permitted and bounding sets?
+fn own_capability(cap: u32) -> bool {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else { return false };
+    let set = |k: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+            .unwrap_or(0)
+    };
+    let bit = 1u64 << cap;
+    set("CapPrm:") & bit != 0 && set("CapBnd:") & bit != 0
+}
+
 /// After setuid with keep-caps: reduce the permitted set to `CAP_NET_BIND_SERVICE` and
 /// make it ambient, so the service gets it at exec (an ordinary binary's capabilities
 /// come from the ambient set; `no_new_privs` does not block this, nothing is gained).
@@ -996,7 +1016,6 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
 /// # Safety
 /// Only call from a `pre_exec` hook, after setuid.
 unsafe fn keep_only_net_bind_service() -> std::io::Result<()> {
-    const CAP_NET_BIND_SERVICE: u32 = 10;
     const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
     #[repr(C)]
     struct Header {

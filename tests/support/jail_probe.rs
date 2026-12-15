@@ -194,6 +194,13 @@ fn main() {
                     Err(e) => format!("bind {port} -> {}", errno_name(&e)),
                 }
             }
+            "mode" => match std::fs::metadata(rest) {
+                Ok(m) => {
+                    use std::os::unix::fs::MetadataExt as _;
+                    format!("mode {rest} -> {:o} uid={}", m.mode() & 0o7777, m.uid())
+                }
+                Err(e) => format!("mode {rest} -> {}", errno_name(&e)),
+            },
             "caps" => {
                 let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
                 let f = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)).map(str::trim).unwrap_or("?").to_string();
