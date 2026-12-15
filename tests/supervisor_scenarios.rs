@@ -1001,3 +1001,42 @@ fn jail_survives_a_deep_tmp_tree() {
     });
     assert!(h.status().pids.is_empty() || h.status().running, "daemon still answers");
 }
+
+/// The jail has its own IPC namespace (host SysV shared memory, semaphores and POSIX
+/// message queues are out of reach) and UTS namespace; the network is the host's.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_has_its_own_ipc_and_uts_namespaces() {
+    let ops = ["readlink:/proc/self/ns/ipc", "readlink:/proc/self/ns/uts", "readlink:/proc/self/ns/net", "echo:END"];
+    let h = Harness::start(Service::jailed_probe(&ops, "").setup(install_probe));
+    let out = h.probe_output();
+    let host = |ns: &str| std::fs::read_link(format!("/proc/self/ns/{ns}")).unwrap().display().to_string();
+    assert_ne!(result(&out, "readlink /proc/self/ns/ipc"), host("ipc"), "{out}");
+    assert_ne!(result(&out, "readlink /proc/self/ns/uts"), host("uts"), "{out}");
+    assert_eq!(result(&out, "readlink /proc/self/ns/net"), host("net"), "{out}");
+}
+
+/// A service that SIGSTOPs everything it can reach (including the stop_command, which
+/// joins its jail) must still be stopped by the deadline.
+///
+/// Note: the narrow window this guards in particular -- the stop_command process frozen
+/// between its switch to the service user and exec, when `spawn()` itself blocks and
+/// only the deadline watchdog in `run_stop_command_in_context` gets it out -- is a few
+/// syscalls wide; this test does not reliably hit it, and passes without the watchdog.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn stop_finishes_even_if_the_service_freezes_the_stop_command() {
+    let h = Harness::start(
+        Service::jailed_probe(&["echo:END", "stopall"], "")
+            .grace_ms(2_000)
+            .process_extra("  stop_command: [\"./jail_probe\", \"echo:stop\"]\n")
+            .setup(install_probe),
+    );
+    h.probe_output();
+    let t0 = Instant::now();
+    let sock = h.sock.clone();
+    let stopper = std::thread::spawn(move || rpc::client_call(&sock, Request::Stop { name: APP.to_string() }));
+    h.wait_for("the jail to empty", Duration::from_secs(20), || h.status().pids.is_empty());
+    assert!(t0.elapsed() < Duration::from_secs(15), "took {:?}", t0.elapsed());
+    let _ = stopper.join();
+}

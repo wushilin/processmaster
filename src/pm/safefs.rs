@@ -369,6 +369,27 @@ pub(crate) fn set_net_bind_capability(file: &impl AsRawFd) -> io::Result<()> {
     .map(|_| ())
 }
 
+/// Does `dir` have any entry? Reads at most one: the directory may be huge.
+pub(crate) fn dir_has_entries(dir: &impl AsRawFd) -> io::Result<bool> {
+    Ok(fs::read_dir(proc_fd_path(dir))?.next().transpose()?.is_some())
+}
+
+/// Up to `max` entry names in `dir` matching `pred`, streaming: memory stays bounded
+/// however many entries the directory has.
+pub(crate) fn find_entries(dir: &impl AsRawFd, max: usize, pred: impl Fn(&OsStr) -> bool) -> io::Result<Vec<OsString>> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(proc_fd_path(dir))? {
+        let n = e?.file_name();
+        if pred(&n) {
+            out.push(n);
+            if out.len() >= max {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Entry names in the directory `dir` (excluding `.`/`..`).
 pub(crate) fn list_dir(dir: &impl AsRawFd) -> io::Result<Vec<OsString>> {
     let mut out = Vec::new();

@@ -259,6 +259,10 @@ pub(crate) struct ChildPlan {
     /// The working directory as opened safely by the daemon; checked like [`BindOp::id`].
     workdir_id: FileId,
     binds: Vec<BindOp>,
+    /// The working directory and every source, held open until the plan is dropped
+    /// (after spawn): an inode that stays open cannot be freed and its number reused
+    /// by another file between the daemon's check and the child's comparison.
+    _pins: Vec<OwnedFd>,
 }
 
 /// Enter the namespaces of a running jail (for `stop_command`).
@@ -293,17 +297,24 @@ fn cstr(b: &[u8]) -> anyhow::Result<CString> {
 ///
 /// `owner` is the service's uid/gid: the previous run's `/tmp` is deleted as that user.
 pub(crate) fn prepare(workdir: &Path, spec: &JailSpec, owner: (u32, u32)) -> anyhow::Result<(ChildPlan, Vec<String>)> {
+    // Before anything runs as `owner` (the old-tmp cleaner).
+    anyhow::ensure!(owner.0 != 0 && owner.1 != 0, "jail: the service must run as a non-root user and group");
     let wd = safefs::open_dir_safely(workdir, false)
         .with_context(|| format!("jail: open working directory {}", workdir.display()))?;
-    let wd_id = FileId::of(&safefs::fstat(&wd)?);
+    let wd_st = safefs::fstat(&wd)?;
+    let wd_id = FileId::of(&wd_st);
     let forbidden = Forbidden::new(&wd)?;
+    let system = forbidden.ancestors.contains(&wd_id)
+        || forbidden.ids.contains(&wd_id)
+        || forbidden.check(&wd, &wd_st, true).is_err();
     anyhow::ensure!(
-        !forbidden.ancestors.contains(&wd_id) && !forbidden.ids.contains(&wd_id),
-        "jail: working directory {} is a system directory (/, /proc, /sys, /dev, /run); use a dedicated directory",
+        !system,
+        "jail: working directory {} is a system directory (/, /proc, /sys, /dev, /run, a kernel filesystem); use a dedicated directory",
         workdir.display()
     );
     let mut notes = vec![];
     let mut binds = vec![];
+    let mut pins: Vec<OwnedFd> = vec![];
     // (target, source) of the mounts planned so far, to place nested ones.
     let mut planned: Vec<(&Path, &Path)> = vec![];
 
@@ -338,9 +349,12 @@ pub(crate) fn prepare(workdir: &Path, spec: &JailSpec, owner: (u32, u32)) -> any
         let src = match safefs::open_path_safely(&m.source).and_then(|fd| {
             let st = safefs::fstat(&fd)?;
             forbidden.check(&fd, &st, m.builtin).with_context(|| format!("mount source {}", m.source.display()))?;
-            Ok(st)
+            Ok((st, fd))
         }) {
-            Ok(st) => st,
+            Ok((st, fd)) => {
+                pins.push(fd);
+                st
+            }
             Err(e) if m.builtin => {
                 notes.push(format!("jail: $essential {} skipped: {e:#}", m.source.display()));
                 continue;
@@ -404,7 +418,8 @@ pub(crate) fn prepare(workdir: &Path, spec: &JailSpec, owner: (u32, u32)) -> any
     }
     reset_tmp(workdir, &wd, owner).context("jail: reset /tmp")?;
 
-    Ok((ChildPlan { workdir: cstr(workdir.as_os_str().as_bytes())?, workdir_id: wd_id, binds }, notes))
+    pins.push(wd);
+    Ok((ChildPlan { workdir: cstr(workdir.as_os_str().as_bytes())?, workdir_id: wd_id, binds, _pins: pins }, notes))
 }
 
 /// What may never be mounted into a jail, nor be its root: `/`, `/proc`, `/sys`,
@@ -451,12 +466,15 @@ impl Forbidden {
         let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
         // SAFETY: valid fd and out-pointer.
         if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut sfs) } == 0 {
-            // proc, sysfs, devpts, cgroup2, debugfs, securityfs, bpf, tracefs, configfs
+            // proc, sysfs, devpts, cgroup2, debugfs, securityfs, bpf, tracefs, configfs,
+            // cgroup v1, binfmt_misc, efivarfs, selinuxfs, pstore, fusectl, hugetlbfs, mqueue
             const KERNEL_FS: &[i64] = &[
                 0x9fa0, 0x6265_6572, 0x1cd1, 0x6367_7270, 0x6462_6720, 0x7363_6673, 0xcafe_4a11, 0x7472_6163, 0x6265_6570,
+                0x0027_e0eb, 0x4249_4e4d, 0xde5e_81e4u32 as i64, 0xf97c_ff8cu32 as i64, 0x6165_676c, 0x6573_5546,
+                0x9584_58f6u32 as i64, 0x1980_0202,
             ];
             anyhow::ensure!(
-                !KERNEL_FS.contains(&(sfs.f_type as i64)),
+                !KERNEL_FS.contains(&(sfs.f_type as i64 & 0xffff_ffff)),
                 "kernel filesystems (proc, sysfs, cgroup, ...) cannot be mounted into a jail"
             );
         }
@@ -487,7 +505,7 @@ fn make_mount_point(wd: &OwnedFd, rel: &Path, dir: bool, builtin: bool) -> anyho
         Some(st) if dir && safefs::is_dir_mode(st.st_mode) => {
             if builtin {
                 let d = safefs::open_subdir_nofollow(&cur, last)?;
-                if !safefs::list_dir(&d)?.is_empty() {
+                if safefs::dir_has_entries(&d)? {
                     return Ok(false);
                 }
             }
@@ -503,9 +521,10 @@ fn make_mount_point(wd: &OwnedFd, rel: &Path, dir: bool, builtin: bool) -> anyho
     Ok(true)
 }
 
-/// Give the run an empty `tmp`: the old one is renamed away and deleted in the
-/// background (a large /tmp must not delay the start). Symlinks are removed, never
-/// followed.
+/// Move the previous run's `tmp` out of the way (the jail's init creates a fresh one,
+/// see [`ChildPlan::setup_root`]) and start deleting old copies in the background.
+/// Nothing is created here: creating `tmp` by name and then opening it to chmod it
+/// would let the service swap in another directory between the two steps.
 ///
 /// The deletion runs as the service user (`rm -rf` in its own process), not in the
 /// daemon: the tree is whatever the service left, so it can be arbitrarily deep (a
@@ -516,57 +535,107 @@ fn reset_tmp(workdir: &Path, wd: &OwnedFd, owner: (u32, u32)) -> anyhow::Result<
     let tmp = OsStr::new("tmp");
     if let Some(st) = safefs::lstat_at(wd, tmp)? {
         if safefs::is_dir_mode(st.st_mode) {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let old = OsString::from(format!("{OLD_TMP_PREFIX}{nanos}"));
+            let old = OsString::from(format!("{OLD_TMP_PREFIX}{}", unique_suffix()));
             renameat(wd, tmp, &old)?;
         } else {
             unlinkat(wd, tmp, false)?;
         }
     }
-    safefs::mkdirat(wd, tmp, 0o1777)?;
-    let t = safefs::open_subdir_nofollow(wd, tmp)?;
-    safefs::chmod_fd(&t, 0o1777)?; // mkdir is subject to the umask
+    start_tmp_cleaner(workdir, wd, owner)
+}
 
-    // Delete every renamed-away tmp, including ones a crash left behind.
-    let leftovers: Vec<OsString> = safefs::list_dir(wd)?
-        .into_iter()
-        .filter(|n| n.as_bytes().starts_with(OLD_TMP_PREFIX.as_bytes()))
-        .collect();
-    if !leftovers.is_empty() {
-        use std::os::unix::process::CommandExt as _;
-        let mut rm = std::process::Command::new("rm");
-        rm.env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .args(["-rf", "--one-file-system", "--"])
-            .args(leftovers.iter().map(|n| workdir.join(n)))
-            .uid(owner.0)
-            .gid(owner.1) // std also clears supplementary groups
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        // SAFETY: setpriority is a plain syscall. Lowest CPU priority: a huge tree can
-        // take minutes of kernel time, outside the service's cgroup.
-        unsafe {
-            rm.pre_exec(|| {
-                libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-                Ok(())
-            });
+fn unique_suffix() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+}
+
+/// A name `reset_tmp` generated: the prefix and up to 40 digits. Anything else the
+/// service may have named `.pm-tmp-old-*` is not ours and is left alone.
+fn is_old_tmp_name(n: &OsStr) -> bool {
+    n.as_bytes()
+        .strip_prefix(OLD_TMP_PREFIX.as_bytes())
+        .is_some_and(|d| !d.is_empty() && d.len() <= 40 && d.iter().all(u8::is_ascii_digit))
+}
+
+/// Working directories with a cleaner running: at most one per service at a time, so a
+/// crash-looping service that keeps refilling what is being deleted cannot pile up
+/// threads and processes.
+static CLEANING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Old copies handed to one `rm`, and its runtime, are bounded; the cleaner then
+/// re-scans (at most 64 rounds) until nothing it generated is left.
+const CLEAN_BATCH: usize = 16;
+const CLEAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn start_tmp_cleaner(workdir: &Path, wd: &OwnedFd, owner: (u32, u32)) -> anyhow::Result<()> {
+    if safefs::find_entries(wd, 1, is_old_tmp_name)?.is_empty() {
+        return Ok(());
+    }
+    {
+        let mut busy = CLEANING.lock().unwrap_or_else(|e| e.into_inner());
+        if busy.iter().any(|p| p == workdir) {
+            return Ok(()); // the running cleaner re-scans when its batch is done
         }
-        let wd = wd.try_clone()?;
-        std::thread::spawn(move || {
-            if rm.status().is_ok() {
-                for n in leftovers {
-                    // Root-owned and in a directory the service may not own; empty now
-                    // unless the service refilled it (then: next start).
-                    let _ = unlinkat(&wd, &n, true);
-                }
+        busy.push(workdir.to_path_buf());
+    }
+    let wd = wd.try_clone()?;
+    let workdir = workdir.to_path_buf();
+    std::thread::spawn(move || {
+        let mut previous: Vec<OsString> = vec![];
+        for _ in 0..64 {
+            let batch = match safefs::find_entries(&wd, CLEAN_BATCH, is_old_tmp_name) {
+                Ok(b) if !b.is_empty() && b != previous => b,
+                _ => break, // done, unreadable, or no progress (undeletable leftovers)
+            };
+            if !remove_as(&workdir, &batch, owner) {
+                break;
             }
+            for n in &batch {
+                // Root-owned, in a directory the service may not own; empty now unless
+                // the service refilled it (then: next round or next start).
+                let _ = unlinkat(&wd, n, true);
+            }
+            previous = batch;
+        }
+        CLEANING.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p != &workdir);
+    });
+    Ok(())
+}
+
+/// `rm -rf` the `names` in `workdir` as `owner`; false if it could not run or timed out.
+fn remove_as(workdir: &Path, names: &[OsString], owner: (u32, u32)) -> bool {
+    use std::os::unix::process::CommandExt as _;
+    let mut rm = std::process::Command::new("rm");
+    rm.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args(["-rf", "--one-file-system", "--"])
+        .args(names.iter().map(|n| workdir.join(n)))
+        .uid(owner.0)
+        .gid(owner.1) // std also clears supplementary groups
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: plain syscalls. Lowest CPU priority (a huge tree can take minutes of
+    // kernel time), and none of the daemon's inherited descriptors.
+    unsafe {
+        rm.pre_exec(|| {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+            cloexec_from(3);
+            Ok(())
         });
     }
-    Ok(())
+    let deadline = std::time::Instant::now() + CLEAN_TIMEOUT;
+    let Ok(mut child) = rm.spawn() else { return false };
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(200)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 fn symlinkat(link: &Path, dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
@@ -625,11 +694,15 @@ pub(crate) fn enter_plan(cgroup_dir: &Path) -> anyhow::Result<EnterPlan> {
     }
     let pidfd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
     let root = std::fs::File::open(format!("/proc/{init}/root")).context("jail: open the jail's root")?;
-    // Same process still? The pidfd pins it; re-check its NSpid after opening.
-    anyhow::ensure!(
-        ns_pids(init).is_some_and(|v| v.last() == Some(&1)),
-        "jail: the service's jail exited"
-    );
+    // Same process still? The pidfd pins it from here on; re-check everything the
+    // selection checked, so a PID reused in between (by another jail's init) is caught.
+    let still = ns_pids(init).is_some_and(|v| v.len() == my_level + 1 && v.last() == Some(&1))
+        && crate::pm::cgroup::list_pids(cgroup_dir)?.contains(&init);
+    anyhow::ensure!(still, "jail: the service's jail exited");
+    // And still alive now that the root is open (a pidfd signal 0 fails once it exited).
+    // SAFETY: valid pidfd, null siginfo.
+    let alive = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, pidfd.as_raw_fd(), 0, std::ptr::null::<u8>(), 0) } == 0;
+    anyhow::ensure!(alive, "jail: the service's jail exited");
     Ok(EnterPlan { pidfd, root: root.into() })
 }
 
@@ -718,6 +791,7 @@ fn kept_mount_flags(st: u64) -> libc::c_ulong {
         (1024, libc::MS_NOATIME),    // ST_NOATIME
         (2048, libc::MS_NODIRATIME), // ST_NODIRATIME
         (4096, libc::MS_RELATIME),   // ST_RELATIME
+        (0x2000, 256),               // ST_NOSYMFOLLOW -> MS_NOSYMFOLLOW
     ];
     MAP.iter().filter(|(s, _)| st & s != 0).fold(0, |acc, (_, m)| acc | m)
 }
@@ -784,8 +858,14 @@ unsafe fn outer_wait(child: libc::pid_t) -> ! {
     unsafe {
         set_name(b"pm-jail\0");
         close_from(3);
-        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT, libc::SIGUSR1, libc::SIGUSR2, libc::SIGPIPE] {
-            libc::signal(s, libc::SIG_IGN);
+        // Every signal a stop_signal can name (and more), but not SIGCHLD (waitpid needs
+        // it), SIGKILL/SIGSTOP (cannot) or the synchronous fault signals.
+        for s in 1..32 {
+            if ![libc::SIGCHLD, libc::SIGKILL, libc::SIGSTOP, libc::SIGSEGV, libc::SIGBUS, libc::SIGFPE, libc::SIGILL, libc::SIGTRAP]
+                .contains(&s)
+            {
+                libc::signal(s, libc::SIG_IGN);
+            }
         }
         let mut status = 0;
         loop {
@@ -840,7 +920,9 @@ impl Launch {
 impl ChildPlan {
     unsafe fn enter(&self) -> io::Result<()> {
         unsafe {
-            chk(libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID))?;
+            // Mounts, PIDs, SysV/POSIX IPC (host shared memory, semaphores and message
+            // queues), hostname. Not the network: that stays the host's.
+            chk(libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS))?;
             let pid = libc::fork();
             if pid < 0 {
                 return Err(err());
@@ -882,6 +964,7 @@ impl ChildPlan {
                 return Err(swapped());
             }
             remount(wd, libc::MS_NOSUID | libc::MS_NODEV)?;
+            self.make_tmp(wd)?;
 
             for b in &self.binds {
                 let t = open_beneath(wd, b.rel.as_ptr(), b.dir)?;
@@ -924,6 +1007,26 @@ impl ChildPlan {
             chk(libc::umount2(c".".as_ptr(), libc::MNT_DETACH))?;
             chk(libc::chdir(c"/".as_ptr()))?;
             Ok(())
+        }
+    }
+
+    /// A fresh `tmp` (mode 1777, root-owned) in the jail root: the daemon renamed the
+    /// old one away. Created by descriptor with umask 0 (this process is the only
+    /// thread), so nothing is ever chmod'ed by name. If the service user got a `tmp` in
+    /// there meanwhile, the start fails (EEXIST).
+    unsafe fn make_tmp(&self, wd: libc::c_int) -> io::Result<()> {
+        unsafe {
+            let p = FdPath::new(wd);
+            let dir = libc::open(p.ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
+            if dir < 0 {
+                return Err(err());
+            }
+            let old_mask = libc::umask(0);
+            let r = libc::mkdirat(dir, c"tmp".as_ptr(), 0o1777);
+            let e = err();
+            libc::umask(old_mask);
+            libc::close(dir);
+            if r != 0 { Err(e) } else { Ok(()) }
         }
     }
 
@@ -985,7 +1088,10 @@ impl ChildPlan {
 impl EnterPlan {
     unsafe fn enter(&self) -> io::Result<()> {
         unsafe {
-            chk(libc::setns(self.pidfd.as_raw_fd(), libc::CLONE_NEWNS | libc::CLONE_NEWPID))?;
+            chk(libc::setns(
+                self.pidfd.as_raw_fd(),
+                libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS,
+            ))?;
             chk(libc::fchdir(self.root.as_raw_fd()))?;
             chk(libc::chroot(c".".as_ptr()))?;
             chk(libc::chdir(c"/".as_ptr()))?;
@@ -1141,11 +1247,10 @@ mod tests {
         assert_eq!(plan.binds.len(), 2);
         let w = d.join("work");
         assert!(w.join("data/deep").is_dir() && w.join("one.conf").is_file());
-        for r in ["proc", "dev", "tmp"] {
+        for r in ["proc", "dev"] {
             assert!(w.join(r).is_dir(), "{r}");
         }
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(std::fs::metadata(w.join("tmp")).unwrap().permissions().mode() & 0o7777, 0o1777);
+        assert!(!w.join("tmp").exists(), "tmp is created inside the jail, not by the daemon");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1217,7 +1322,7 @@ mod tests {
         std::fs::write(d.join("work/tmp/old"), "o").unwrap();
         std::os::unix::fs::symlink(d.join("victim"), d.join("work/tmp/link")).unwrap();
         prepare(&d.join("work"), &JailSpec::default(), me()).unwrap();
-        assert_eq!(std::fs::read_dir(d.join("work/tmp")).unwrap().count(), 0);
+        assert!(!d.join("work/tmp").exists(), "moved away; the jail creates a fresh one");
         for _ in 0..100 {
             let left = std::fs::read_dir(d.join("work")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(OLD_TMP_PREFIX));
             if !left {
@@ -1227,11 +1332,10 @@ mod tests {
         }
         assert!(d.join("victim/keep").exists());
 
-        // tmp replaced by a symlink: removed, recreated as a directory.
-        std::fs::remove_dir_all(d.join("work/tmp")).unwrap();
+        // tmp replaced by a symlink: the link is removed, its target untouched.
         std::os::unix::fs::symlink(d.join("victim"), d.join("work/tmp")).unwrap();
         prepare(&d.join("work"), &JailSpec::default(), me()).unwrap();
-        assert!(std::fs::symlink_metadata(d.join("work/tmp")).unwrap().is_dir());
+        assert!(std::fs::symlink_metadata(d.join("work/tmp")).is_err());
         assert!(d.join("victim/keep").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1299,7 +1403,62 @@ mod tests {
     }
 
     #[test]
+    fn only_generated_old_tmp_names_are_cleaned() {
+        assert!(is_old_tmp_name(OsStr::new(".pm-tmp-old-1765790000123456789")));
+        for n in [".pm-tmp-old-", ".pm-tmp-old-12x", ".pm-tmp-old-1/2", "tmp", ".pm-tmp-old-123456789012345678901234567890123456789012"] {
+            assert!(!is_old_tmp_name(OsStr::new(n)), "{n}");
+        }
+    }
+
+    /// Thousands of look-alike names with long suffixes (which once pushed the `rm`
+    /// command line past ARG_MAX, silently disabling all cleanup) are ignored; the real
+    /// leftover is still deleted.
+    #[test]
+    fn cleanup_ignores_look_alike_names() {
+        let d = scratch("lookalike");
+        let w = d.join("work");
+        for i in 0..3000 {
+            std::fs::create_dir(w.join(format!("{OLD_TMP_PREFIX}{i}{}", "a".repeat(200)))).unwrap();
+        }
+        std::fs::create_dir_all(w.join("tmp/sub")).unwrap();
+        prepare(&w, &JailSpec::default(), me()).unwrap();
+        let real_left = || std::fs::read_dir(&w).unwrap().flatten().any(|e| is_old_tmp_name(&e.file_name()));
+        let gone = (0..200).any(|_| {
+            let l = real_left();
+            if l {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            !l
+        });
+        assert!(gone, "the real old tmp was not deleted");
+        let lookalikes = std::fs::read_dir(&w).unwrap().flatten().filter(|e| e.file_name().len() > 100).count();
+        assert_eq!(lookalikes, 3000, "names the daemon did not generate are left alone");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn find_entries_stops_at_the_cap() {
+        let d = scratch("cap");
+        for i in 0..50 {
+            std::fs::write(d.join(format!("work/f{i}")), "").unwrap();
+        }
+        let wd = safefs::open_dir_safely(&d.join("work"), false).unwrap();
+        assert_eq!(safefs::find_entries(&wd, 7, |_| true).unwrap().len(), 7);
+        assert!(safefs::dir_has_entries(&wd).unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn prepare_refuses_a_root_owner() {
+        let d = scratch("rootowner");
+        let e = prepare(&d.join("work"), &JailSpec::default(), (0, 0)).err().expect("must refuse");
+        assert!(format!("{e:#}").contains("non-root"), "{e:#}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn remount_keeps_the_hosts_mount_flags() {
+        assert_eq!(kept_mount_flags(0x2000), 256, "nosymfollow");
         // ST_RDONLY | ST_NOEXEC | ST_VALID(0x20, ignored)
         assert_eq!(kept_mount_flags(1 | 8 | 0x20), libc::MS_RDONLY | libc::MS_NOEXEC);
         assert_eq!(kept_mount_flags(2 | 4 | 4096), libc::MS_NOSUID | libc::MS_NODEV | libc::MS_RELATIME);

@@ -528,20 +528,30 @@ How it works, and what it guarantees:
 
 - The daemon prepares the working directory as root: it creates the mount points (empty
   directories such as `usr/`, `etc/`, `proc/`, `dev/`) and the `$essential` symlinks in it,
-  and resets `tmp/`. Nothing there follows a symlink: a mount point the service replaced with
-  a symlink makes the start fail instead.
-- The previous run's `tmp/` is renamed to `.pm-tmp-old-*` and deleted in the background by
-  `rm -rf` running **as the service user** at the lowest CPU priority, not by the daemon:
-  the service decides what is in it (an arbitrarily deep tree, files it keeps adding), so
-  the deletion can only remove what the service user could remove anyway, and cannot
-  affect the daemon. Files the service user cannot delete (e.g. put there by root) stay
-  in `.pm-tmp-old-*` until removed by hand.
-- The launcher enters a private mount namespace and a private PID namespace, bind-mounts
+  and moves the old `tmp/` away. Nothing there follows a symlink: a mount point the service
+  replaced with a symlink makes the start fail instead. The daemon never reads a whole
+  directory the service controls into memory (however many entries it has).
+- The new `tmp/` (root-owned, mode 1777) is created by the jail's init inside the new mount
+  namespace, by descriptor; the daemon never creates or `chmod`s it by name, so the
+  service cannot swap another directory in to have root change its mode.
+- The previous run's `tmp/` is renamed to `.pm-tmp-old-<number>` and deleted in the
+  background by `rm -rf` running **as the service user** at the lowest CPU priority, not by
+  the daemon: the service decides what is in it (an arbitrarily deep tree, files it keeps
+  adding), so the deletion can only remove what the service user could remove anyway.
+  At most one cleaner runs per service, in batches of 16 with a 10-minute limit each, and
+  only names the daemon generated are touched. Files the service user cannot delete (e.g.
+  put there by root) stay in `.pm-tmp-old-*` until removed by hand. The cleaner runs
+  outside the service's cgroup, so its CPU time is not charged to the service.
+- The launcher enters private mount, PID, IPC and UTS namespaces, bind-mounts
   everything (`nosuid`, `nodev`, read-only unless `writable`; flags the host mount already
   has, such as `ro` or `noexec`, are kept, so `writable: true` cannot make a read-only host
   mount writable), and `pivot_root`s into the
   working directory. Only then does it switch to the service user, with `no_new_privs` set
-  (setuid binaries cannot regain privileges), and exec the command.
+  (setuid binaries cannot regain privileges), joins a fresh session keyring (the daemon's
+  keys stay out of reach), and execs the command.
+- Binds are not recursive: if a source has other filesystems mounted below it, the jail
+  sees the directories underneath those mounts (what the mounts hide on the host), not
+  the mounted filesystems. Mount each such filesystem explicitly if the service needs it.
 - A mount inside another mount (e.g. `- { source: /srv/myapp-conf/hosts, target: /etc/hosts }`
   with `$essential`) needs the path to exist in the outer mount's source (`/etc/hosts` does).
 - `stop_command` runs **inside the running jail** (same files, same PIDs, so
@@ -597,8 +607,8 @@ Security notes:
 
 Limits:
 
-- The jail isolates the filesystem and processes. The network is the host's; there is no
-  user-namespace remapping.
+- The jail isolates the filesystem, processes, SysV/POSIX IPC and the hostname. The network
+  is the host's (including abstract Unix sockets); there is no user-namespace remapping.
 - Absolute host paths in `start_command`, environment values or config files must be the
   paths as seen inside (`/opt/myapp/bin/x` becomes `/bin/x` or `./bin/x`). Logs are written by the
   daemon from the host side, so `logs:` paths are unaffected.

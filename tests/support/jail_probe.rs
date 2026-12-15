@@ -17,6 +17,8 @@
 //!                         resolve, or the errno
 //!   deep:/dir:levels      create /dir/d/d/d/... `levels` deep
 //!   mountopts:/path       the mount options of the mount at /path (from mountinfo)
+//!   readlink:/path        the link's target
+//!   stopall               forever: SIGSTOP every process it can (kill(-1)), every ms
 //!   echo:text             print text
 //!   sleep:secs            sleep
 //!   exit:code             exit now
@@ -217,6 +219,17 @@ fn main() {
                     .last()
                     .unwrap_or_else(|| "not a mount".into());
                 format!("mountopts {rest} -> {opts}")
+            }
+            "readlink" => match std::fs::read_link(rest) {
+                Ok(t) => format!("readlink {rest} -> {}", t.display()),
+                Err(e) => format!("readlink {rest} -> {}", errno_name(&e)),
+            },
+            "stopall" => {
+                let _ = out.flush();
+                loop {
+                    unsafe { kill(-1, 19) };
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
             }
             "echo" => rest.to_string(),
             "sleep" => {
