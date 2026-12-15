@@ -505,7 +505,24 @@ Rules, checked when the definition loads (`pmctl update`):
 
 - `user` is required and must not be `root`/`0`; `jail_mounts` requires `jail: true`.
 - Paths are absolute, without `.`/`..`; the target cannot be `/` or under `/proc`, `/dev`, `/tmp`.
+- Sources cannot be `/`, `/run` (`/var/run`), or anything under `/proc`, `/sys`, `/dev`.
 - Unknown `$aliases`, missing sources of explicit entries and duplicate targets are errors.
+
+Checked again at every start (a failed check refuses the start):
+
+- The working directory cannot be `/`, `/proc`, `/sys`, `/dev` or `/run`.
+- A source cannot be one of those (compared by inode, so a symlink or bind mount to them
+  is caught too), a kernel filesystem (proc, sysfs, cgroup, ...), or a directory that
+  contains the working directory (`/srv` for a jail in `/srv/myapp` would expose the jail
+  itself and its neighbours; `$essential` entries are exempt, so a jail under `/usr/local`
+  still gets `/usr`).
+- A source is opened without following symlinks a non-root user could have placed:
+  symlinks in root-owned, non-writable directories are followed (`/etc/resolv.conf` ->
+  `../run/...` works), anything else is refused. After mounting, the launcher checks that
+  each mount is the very file or directory the daemon checked (device and inode), and the
+  same for the working directory, so swapping one for a symlink between the check and the
+  mount fails the start ("Stale file handle") instead of mounting the symlink's target.
+- The service user must not be in group `root`.
 
 How it works, and what it guarantees:
 
@@ -513,12 +530,20 @@ How it works, and what it guarantees:
   directories such as `usr/`, `etc/`, `proc/`, `dev/`) and the `$essential` symlinks in it,
   and resets `tmp/`. Nothing there follows a symlink: a mount point the service replaced with
   a symlink makes the start fail instead.
+- The previous run's `tmp/` is renamed to `.pm-tmp-old-*` and deleted in the background by
+  `rm -rf` running **as the service user** at the lowest CPU priority, not by the daemon:
+  the service decides what is in it (an arbitrarily deep tree, files it keeps adding), so
+  the deletion can only remove what the service user could remove anyway, and cannot
+  affect the daemon. Files the service user cannot delete (e.g. put there by root) stay
+  in `.pm-tmp-old-*` until removed by hand.
 - The launcher enters a private mount namespace and a private PID namespace, bind-mounts
-  everything (`nosuid`, `nodev`, read-only unless `writable`), and `pivot_root`s into the
+  everything (`nosuid`, `nodev`, read-only unless `writable`; flags the host mount already
+  has, such as `ro` or `noexec`, are kept, so `writable: true` cannot make a read-only host
+  mount writable), and `pivot_root`s into the
   working directory. Only then does it switch to the service user, with `no_new_privs` set
   (setuid binaries cannot regain privileges), and exec the command.
-- A mount inside another mount (e.g. `- { source: ./hosts, target: /etc/hosts }` with
-  `$essential`) needs the path to exist in the outer mount's source (`/etc/hosts` does).
+- A mount inside another mount (e.g. `- { source: /srv/myapp-conf/hosts, target: /etc/hosts }`
+  with `$essential`) needs the path to exist in the outer mount's source (`/etc/hosts` does).
 - `stop_command` runs **inside the running jail** (same files, same PIDs, so
   `kill $(cat app.pid)` works). Cron jobs run jailed the same way, each run in a fresh jail.
 - Stop signals, `cgroup.kill`, resource limits and restart policies work as for any service.
@@ -555,9 +580,15 @@ Security notes:
   kernel then runs a program of its choice as root), or rewrite the host's processmaster
   binary through `/proc/1/exe` (the jail's init is a fork of the daemon; compare runc
   CVE-2019-5736). A non-root user can do none of these.
-- **No leaked descriptors.** Every descriptor the daemon opens while preparing the jail is
-  close-on-exec, and the helpers close everything from fd 3 up before forking, so no host
-  directory handle reaches the service (compare runc CVE-2024-21626).
+- **No leaked descriptors.** Every descriptor the daemon opens is close-on-exec, the
+  helpers close everything from fd 3 up, and the service process marks every descriptor
+  from 3 up close-on-exec right before exec, including any the daemon itself inherited
+  from whatever started it. So no host directory handle reaches the service (compare runc
+  CVE-2024-21626; `jail_does_not_pass_on_descriptors_the_daemon_inherited` tests this).
+- **Supplementary groups are kept.** The service keeps the groups of its user (except
+  `root`, which is refused). Inside the jail most powerful groups are inert (`disk` and
+  `kmem` have no devices in the jail's `/dev`, `docker` has no socket unless you mount it),
+  but group permissions on mounted paths apply as usual.
 - **Kernel bugs are not covered.** A kernel privilege escalation reachable by any user
   (Dirty COW CVE-2016-5195, Dirty Pipe CVE-2022-0847, which wrote into read-only files)
   works from inside the jail as well, as it does from a container without seccomp. Keep the

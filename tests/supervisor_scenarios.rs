@@ -44,6 +44,9 @@ struct Service {
     process_extra: String,
     /// Runs before the daemon starts, with the harness directory (work is `<dir>/work`).
     setup: Option<SetupFn>,
+    /// Start the daemon with an inherited (non-CLOEXEC) descriptor on the host's `/`
+    /// at this fd number, as a careless parent process might leave it.
+    leak_root_fd: Option<i32>,
 }
 
 impl Service {
@@ -57,6 +60,7 @@ impl Service {
             start_command: None,
             process_extra: String::new(),
             setup: None,
+            leak_root_fd: None,
         }
     }
     fn policy(mut self, p: &'static str) -> Self {
@@ -158,15 +162,30 @@ impl Harness {
         );
 
         let log = std::fs::File::create(dir.join("daemon.out")).unwrap();
-        let daemon = Command::new(env!("CARGO_BIN_EXE_processmaster"))
-            .arg("-c")
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_processmaster"));
+        cmd.arg("-c")
             .arg(dir.join("config.yaml"))
             .current_dir(&dir)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .expect("spawn processmaster");
+            .stderr(log);
+        let host_root = std::fs::File::open("/").unwrap();
+        if let Some(n) = svc.leak_root_fd {
+            use std::os::fd::AsRawFd as _;
+            use std::os::unix::process::CommandExt as _;
+            let fd = host_root.as_raw_fd();
+            // SAFETY: dup2 is async-signal-safe; the copy is not close-on-exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::dup2(fd, n) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let daemon = cmd.spawn().expect("spawn processmaster");
+        drop(host_root);
         let h = Harness {
             dir,
             sock,
@@ -707,6 +726,11 @@ fn jail_tmp_is_emptied_on_every_start_without_following_symlinks() {
             std::fs::create_dir_all(&tmp).unwrap();
             std::fs::write(tmp.join("old.txt"), "old").unwrap();
             std::os::unix::fs::symlink(&v2, tmp.join("link")).unwrap();
+            // As the service would have left them: owned by the service user.
+            let (uid, gid) = nobody();
+            for p in [tmp.clone(), tmp.join("old.txt"), tmp.join("link")] {
+                nix::unistd::fchownat(None, &p, Some(uid), Some(gid), nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW).unwrap();
+            }
         }),
     );
     let out = h.probe_output();
@@ -915,4 +939,65 @@ fn jail_https_client_needs_the_ca_bundle() {
     drop(h);
     let h = Harness::start(Service::jailed_probe(&[read, "echo:END"], "  jail_mounts:\n    - /etc/pki\n").setup(install_probe));
     assert!(result(&h.probe_output(), "read /etc/pki/tls/certs/ca-bundle.crt").starts_with("ok "));
+}
+
+// ---- jails: review fixes ---------------------------------------------------------------
+
+/// A descriptor the daemon inherited (here one on the host's `/`, at fd 9) must not
+/// reach the service: through it, `/proc/self/fd/9/etc/shadow` is outside the jail
+/// (cf. runc CVE-2024-21626).
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_does_not_pass_on_descriptors_the_daemon_inherited() {
+    let mut svc = Service::jailed_probe(&["ls:/proc/self/fd", "ls:/proc/self/fd/9/", "echo:END"], "").setup(install_probe);
+    svc.leak_root_fd = Some(9);
+    let h = Harness::start(svc);
+    let daemon_fds = std::fs::read_dir(format!("/proc/{}/fd", h.daemon.as_ref().unwrap().id())).unwrap();
+    assert!(daemon_fds.flatten().any(|e| e.file_name() == "9"), "the test must really leak fd 9 into the daemon");
+    let out = h.probe_output();
+    // 0-2 and the descriptor `ls` itself has open.
+    assert_eq!(result(&out, "ls /proc/self/fd"), "0 1 2 3", "{out}");
+    assert_eq!(result(&out, "ls /proc/self/fd/9/"), "ENOENT", "{out}");
+}
+
+/// Host mount flags survive the read-only remount: a `noexec,ro` source stays both,
+/// even with `writable: true`.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_keeps_the_hosts_mount_flags() {
+    let h = Harness::start(
+        Service::jailed_probe(&["mountopts:/ne", "write:/ne/x", "mountopts:/", "echo:END"], "  jail_mounts:\n    - {source: %DIR%/ne, target: /ne, writable: true}\n")
+            .setup(|dir| {
+                install_probe(dir);
+                let ne = dir.join("ne");
+                std::fs::create_dir_all(&ne).unwrap();
+                let st = Command::new("mount").args(["-t", "tmpfs", "-o", "ro,noexec,size=1m", "tmpfs"]).arg(&ne).status().unwrap();
+                assert!(st.success(), "mount tmpfs");
+            }),
+    );
+    let out = h.probe_output();
+    let _ = Command::new("umount").arg("-l").arg(h.dir.join("ne")).status();
+    let opts: Vec<&str> = result(&out, "mountopts /ne").split(',').collect();
+    assert!(opts.contains(&"ro") && opts.contains(&"noexec") && opts.contains(&"nosuid"), "{out}");
+    assert_eq!(result(&out, "write /ne/x"), "EROFS", "{out}");
+    let root: Vec<&str> = result(&out, "mountopts /").split(',').collect();
+    assert!(root.contains(&"nosuid") && root.contains(&"nodev"), "{out}");
+}
+
+/// A service leaves a very deep tree in /tmp and is restarted: the daemon survives,
+/// the new run gets an empty /tmp, and the old tree is deleted (as the service user).
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_survives_a_deep_tmp_tree() {
+    let h = Harness::start(Service::jailed_probe(&["ls:/tmp", "deep:/tmp/x:10000", "echo:END"], "").setup(install_probe));
+    let out = h.probe_output();
+    assert_eq!(result(&out, "deep /tmp/x"), "ok", "{out}");
+    std::fs::remove_file(h.work().join("logs/stdout.log")).unwrap();
+    h.start_service();
+    let out = h.probe_output();
+    assert_eq!(result(&out, "ls /tmp"), "", "{out}");
+    h.wait_for("the old /tmp to be deleted", Duration::from_secs(60), || {
+        std::fs::read_dir(h.work()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".pm-tmp-old-"))
+    });
+    assert!(h.status().pids.is_empty() || h.status().running, "daemon still answers");
 }

@@ -872,8 +872,8 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
     if p.jail.is_some() {
         anyhow::ensure!(nix::unistd::geteuid().is_root(), "a jail needs processmaster to run as root");
         anyhow::ensure!(
-            creds.as_ref().is_some_and(|c| c.uid != 0 && c.gid != 0),
-            "a jailed service must run as a non-root user and group"
+            creds.as_ref().is_some_and(|c| c.uid != 0 && c.gid != 0 && !c.groups.contains(&0)),
+            "a jailed service must run as a non-root user and group, and not be in group root"
         );
     }
     let jail = p.jail.clone();
@@ -940,15 +940,27 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
                     return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
                 }
             }
-            // setuid binaries inside the jail must not regain privileges.
-            if jail.is_some() && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
+            if jail.is_some() {
+                // setuid binaries inside the jail must not regain privileges.
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // No descriptor of the daemon's may reach the service: one on a host
+                // directory is a way out of the jail (cf. runc CVE-2024-21626). Our own
+                // opens are all O_CLOEXEC, but the daemon may have inherited others.
+                // Mark, not close: std's exec-error pipe must stay open until exec.
+                crate::pm::jail::cloexec_from(3);
             }
             Ok(())
         });
     }
 
     Ok(cmd)
+}
+
+/// The numeric uid/gid a service runs as (`process.user` / `process.group`).
+pub(crate) fn service_ids(user: Option<&str>, group: Option<&str>) -> anyhow::Result<Option<(u32, u32)>> {
+    Ok(resolve_credentials(user, group)?.map(|c| (c.uid, c.gid)))
 }
 
 /// Convenience wrapper over [`build_command`] + `spawn()`.

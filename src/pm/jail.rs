@@ -178,6 +178,9 @@ pub fn lower(
                 ))
             );
         }
+        if let Some(why) = forbidden_source(&m.source) {
+            return Err(ctx(format!("process.jail_mounts: source {} is not allowed: {why}", m.source.display())));
+        }
         if !m.builtin {
             // A typo should show up at `pmctl update`, not as a failed start.
             anyhow::ensure!(
@@ -189,6 +192,23 @@ pub fn lower(
     // Parents before children, so /etc is mounted before a mount inside it.
     out.sort_by_key(|m| m.target.components().count());
     Ok(Some(JailSpec { mounts: out }))
+}
+
+/// Host paths that must never be mounted into a jail, by name (checked again by inode
+/// and filesystem type when the jail is built, see [`check_source_fd`]).
+fn forbidden_source(p: &Path) -> Option<&'static str> {
+    if p == Path::new("/") {
+        return Some("that is the whole host filesystem");
+    }
+    for k in ["/proc", "/sys", "/dev"] {
+        if p.starts_with(k) {
+            return Some("kernel and device filesystems would undo the jail (the jail has its own /proc and /dev)");
+        }
+    }
+    if p == Path::new("/run") || p == Path::new("/var/run") {
+        return Some("it holds every daemon's control socket; mount the one directory you need");
+    }
+    None
 }
 
 fn check_abs_path(p: &Path) -> Result<(), String> {
@@ -213,11 +233,31 @@ struct BindOp {
     rel: CString,
     writable: bool,
     dir: bool,
+    /// What `source` was when the daemon opened it safely. The child mounts by path (a
+    /// descriptor from the daemon's mount namespace cannot be a bind source after
+    /// `unshare`), then checks the new mount is this inode: a source swapped for a
+    /// symlink in between fails the start instead of mounting what the link points to.
+    id: FileId,
+}
+
+/// Device and inode: identifies a file across opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    dev: u64,
+    ino: u64,
+}
+
+impl FileId {
+    fn of(st: &libc::stat) -> Self {
+        FileId { dev: st.st_dev, ino: st.st_ino }
+    }
 }
 
 /// Everything the launching child needs, prepared in the parent.
 pub(crate) struct ChildPlan {
     workdir: CString,
+    /// The working directory as opened safely by the daemon; checked like [`BindOp::id`].
+    workdir_id: FileId,
     binds: Vec<BindOp>,
 }
 
@@ -250,9 +290,18 @@ fn cstr(b: &[u8]) -> anyhow::Result<CString> {
 /// on a directory the service user can write to, so nothing here follows a symlink.
 ///
 /// Returns the plan and human-readable notes about skipped built-in mounts.
-pub(crate) fn prepare(workdir: &Path, spec: &JailSpec) -> anyhow::Result<(ChildPlan, Vec<String>)> {
+///
+/// `owner` is the service's uid/gid: the previous run's `/tmp` is deleted as that user.
+pub(crate) fn prepare(workdir: &Path, spec: &JailSpec, owner: (u32, u32)) -> anyhow::Result<(ChildPlan, Vec<String>)> {
     let wd = safefs::open_dir_safely(workdir, false)
         .with_context(|| format!("jail: open working directory {}", workdir.display()))?;
+    let wd_id = FileId::of(&safefs::fstat(&wd)?);
+    let forbidden = Forbidden::new(&wd)?;
+    anyhow::ensure!(
+        !forbidden.ancestors.contains(&wd_id) && !forbidden.ids.contains(&wd_id),
+        "jail: working directory {} is a system directory (/, /proc, /sys, /dev, /run); use a dedicated directory",
+        workdir.display()
+    );
     let mut notes = vec![];
     let mut binds = vec![];
     // (target, source) of the mounts planned so far, to place nested ones.
@@ -284,16 +333,23 @@ pub(crate) fn prepare(workdir: &Path, spec: &JailSpec) -> anyhow::Result<(ChildP
             continue;
         }
 
-        let src = match std::fs::metadata(&m.source) {
-            Ok(md) => md,
+        // Opened without following any symlink a non-root user could have placed, and
+        // identified by inode: the child verifies it mounted exactly this.
+        let src = match safefs::open_path_safely(&m.source).and_then(|fd| {
+            let st = safefs::fstat(&fd)?;
+            forbidden.check(&fd, &st, m.builtin).with_context(|| format!("mount source {}", m.source.display()))?;
+            Ok(st)
+        }) {
+            Ok(st) => st,
             Err(e) if m.builtin => {
-                notes.push(format!("jail: $essential {} skipped: {e}", m.source.display()));
+                notes.push(format!("jail: $essential {} skipped: {e:#}", m.source.display()));
                 continue;
             }
             Err(e) => return Err(e).with_context(|| format!("jail: mount source {}", m.source.display())),
         };
-        let dir = src.is_dir();
-        if !dir && !src.is_file() {
+        let id = FileId::of(&src);
+        let dir = safefs::is_dir_mode(src.st_mode);
+        if !dir && !safefs::is_reg_mode(src.st_mode) {
             anyhow::ensure!(m.builtin, "jail: mount source {} is not a file or directory", m.source.display());
             continue;
         }
@@ -318,6 +374,7 @@ pub(crate) fn prepare(workdir: &Path, spec: &JailSpec) -> anyhow::Result<(ChildP
                 rel: cstr(rel.as_os_str().as_bytes())?,
                 writable: m.writable,
                 dir,
+                id,
             });
             planned.push((&m.target, &m.source));
             continue;
@@ -326,11 +383,12 @@ pub(crate) fn prepare(workdir: &Path, spec: &JailSpec) -> anyhow::Result<(ChildP
             Ok(true) => {
                 planned.push((&m.target, &m.source));
                 binds.push(BindOp {
-                source: cstr(m.source.as_os_str().as_bytes())?,
-                rel: cstr(rel.as_os_str().as_bytes())?,
-                writable: m.writable,
-                dir,
-            })
+                    source: cstr(m.source.as_os_str().as_bytes())?,
+                    rel: cstr(rel.as_os_str().as_bytes())?,
+                    writable: m.writable,
+                    dir,
+                    id,
+                })
             }
             Ok(false) => notes.push(format!(
                 "jail: $essential {} skipped: the working directory has its own {}",
@@ -344,9 +402,66 @@ pub(crate) fn prepare(workdir: &Path, spec: &JailSpec) -> anyhow::Result<(ChildP
     for d in ["proc", "dev"] {
         make_mount_point(&wd, Path::new(d), true, false).with_context(|| format!("jail: mount point /{d}"))?;
     }
-    reset_tmp(workdir, &wd).context("jail: reset /tmp")?;
+    reset_tmp(workdir, &wd, owner).context("jail: reset /tmp")?;
 
-    Ok((ChildPlan { workdir: cstr(workdir.as_os_str().as_bytes())?, binds }, notes))
+    Ok((ChildPlan { workdir: cstr(workdir.as_os_str().as_bytes())?, workdir_id: wd_id, binds }, notes))
+}
+
+/// What may never be mounted into a jail, nor be its root: `/`, `/proc`, `/sys`,
+/// `/dev`, `/run` by inode, kernel filesystems by type, and the working directory's own
+/// ancestors (they contain the jail, other services and more).
+struct Forbidden {
+    ids: Vec<FileId>,
+    ancestors: Vec<FileId>,
+}
+
+impl Forbidden {
+    fn new(wd: &OwnedFd) -> anyhow::Result<Self> {
+        let mut ids = vec![];
+        for p in ["/", "/proc", "/sys", "/dev", "/run"] {
+            if let Ok(md) = std::fs::metadata(p) {
+                use std::os::unix::fs::MetadataExt as _;
+                ids.push(FileId { dev: md.dev(), ino: md.ino() });
+            }
+        }
+        let root = ids[0];
+        // Walk up with "..": fd-relative, so nothing the service renames changes it.
+        let mut ancestors = vec![];
+        let mut cur = safefs::openat(wd, OsStr::new(".."), libc::O_PATH | libc::O_DIRECTORY, 0)?;
+        for _ in 0..256 {
+            let id = FileId::of(&safefs::fstat(&cur)?);
+            ancestors.push(id);
+            if id == root {
+                break;
+            }
+            cur = safefs::openat(&cur, OsStr::new(".."), libc::O_PATH | libc::O_DIRECTORY, 0)?;
+        }
+        Ok(Forbidden { ids, ancestors })
+    }
+
+    /// `builtin`: `$essential` entries may be ancestors (a working directory under
+    /// /usr/local is fine with /usr mounted read-only); explicit entries may not.
+    fn check(&self, fd: &OwnedFd, st: &libc::stat, builtin: bool) -> anyhow::Result<()> {
+        let id = FileId::of(st);
+        anyhow::ensure!(!self.ids.contains(&id), "/, /proc, /sys, /dev and /run cannot be mounted into a jail");
+        anyhow::ensure!(
+            builtin || !self.ancestors.contains(&id),
+            "it contains the working directory (and with it the jail itself)"
+        );
+        let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: valid fd and out-pointer.
+        if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut sfs) } == 0 {
+            // proc, sysfs, devpts, cgroup2, debugfs, securityfs, bpf, tracefs, configfs
+            const KERNEL_FS: &[i64] = &[
+                0x9fa0, 0x6265_6572, 0x1cd1, 0x6367_7270, 0x6462_6720, 0x7363_6673, 0xcafe_4a11, 0x7472_6163, 0x6265_6570,
+            ];
+            anyhow::ensure!(
+                !KERNEL_FS.contains(&(sfs.f_type as i64)),
+                "kernel filesystems (proc, sysfs, cgroup, ...) cannot be mounted into a jail"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Create the mount point `rel` under `wd`, refusing symlinks anywhere on the way.
@@ -391,7 +506,13 @@ fn make_mount_point(wd: &OwnedFd, rel: &Path, dir: bool, builtin: bool) -> anyho
 /// Give the run an empty `tmp`: the old one is renamed away and deleted in the
 /// background (a large /tmp must not delay the start). Symlinks are removed, never
 /// followed.
-fn reset_tmp(workdir: &Path, wd: &OwnedFd) -> anyhow::Result<()> {
+///
+/// The deletion runs as the service user (`rm -rf` in its own process), not in the
+/// daemon: the tree is whatever the service left, so it can be arbitrarily deep (a
+/// recursive delete in the daemon overflows its stack) or keep changing while it is
+/// deleted. As the service user, the worst it can make `rm` do is delete what it could
+/// delete itself. The empty top directory (root-owned) is removed by the daemon after.
+fn reset_tmp(workdir: &Path, wd: &OwnedFd, owner: (u32, u32)) -> anyhow::Result<()> {
     let tmp = OsStr::new("tmp");
     if let Some(st) = safefs::lstat_at(wd, tmp)? {
         if safefs::is_dir_mode(st.st_mode) {
@@ -415,11 +536,33 @@ fn reset_tmp(workdir: &Path, wd: &OwnedFd) -> anyhow::Result<()> {
         .filter(|n| n.as_bytes().starts_with(OLD_TMP_PREFIX.as_bytes()))
         .collect();
     if !leftovers.is_empty() {
-        let base = workdir.to_path_buf();
+        use std::os::unix::process::CommandExt as _;
+        let mut rm = std::process::Command::new("rm");
+        rm.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args(["-rf", "--one-file-system", "--"])
+            .args(leftovers.iter().map(|n| workdir.join(n)))
+            .uid(owner.0)
+            .gid(owner.1) // std also clears supplementary groups
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // SAFETY: setpriority is a plain syscall. Lowest CPU priority: a huge tree can
+        // take minutes of kernel time, outside the service's cgroup.
+        unsafe {
+            rm.pre_exec(|| {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                Ok(())
+            });
+        }
+        let wd = wd.try_clone()?;
         std::thread::spawn(move || {
-            for n in leftovers {
-                // remove_dir_all removes a symlink itself, never what it points to.
-                let _ = std::fs::remove_dir_all(base.join(&n));
+            if rm.status().is_ok() {
+                for n in leftovers {
+                    // Root-owned and in a directory the service may not own; empty now
+                    // unless the service refilled it (then: next start).
+                    let _ = unlinkat(&wd, &n, true);
+                }
             }
         });
     }
@@ -550,17 +693,72 @@ unsafe fn open_beneath(dir: libc::c_int, rel: *const libc::c_char, directory: bo
     if fd < 0 { Err(err()) } else { Ok(fd as libc::c_int) }
 }
 
-unsafe fn remount(fd: libc::c_int, flags: libc::c_ulong) -> io::Result<()> {
+/// Remount the bind mount `fd` is on with `add` on top of the flags it already has. A
+/// bind remount *sets* the per-mount flags, so without this a host `ro` or `noexec` on
+/// the source would be dropped inside the jail.
+unsafe fn remount(fd: libc::c_int, add: libc::c_ulong) -> io::Result<()> {
     let p = FdPath::new(fd);
+    // glibc's fstatvfs is fstatfs plus a field copy on any kernel that reports
+    // f_flags (2.6.36+): no allocation, fine between fork and exec.
+    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+    chk(unsafe { libc::fstatvfs(fd, &mut sv) })?;
+    let flags = kept_mount_flags(sv.f_flag as u64) | add;
     chk(unsafe {
         libc::mount(std::ptr::null(), p.ptr(), std::ptr::null(), libc::MS_BIND | libc::MS_REMOUNT | flags, std::ptr::null())
     })
+}
+
+/// statfs `f_flags` (ST_*) -> the MS_* flags a bind remount must keep.
+fn kept_mount_flags(st: u64) -> libc::c_ulong {
+    const MAP: &[(u64, libc::c_ulong)] = &[
+        (1, libc::MS_RDONLY),        // ST_RDONLY
+        (2, libc::MS_NOSUID),        // ST_NOSUID
+        (4, libc::MS_NODEV),         // ST_NODEV
+        (8, libc::MS_NOEXEC),        // ST_NOEXEC
+        (1024, libc::MS_NOATIME),    // ST_NOATIME
+        (2048, libc::MS_NODIRATIME), // ST_NODIRATIME
+        (4096, libc::MS_RELATIME),   // ST_RELATIME
+    ];
+    MAP.iter().filter(|(s, _)| st & s != 0).fold(0, |acc, (_, m)| acc | m)
+}
+
+/// Is `fd` the file `want`? (fstat works on O_PATH descriptors.)
+unsafe fn is_file(fd: libc::c_int, want: FileId) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    unsafe { libc::fstat(fd, &mut st) == 0 && FileId::of(&st) == want }
+}
+
+/// The working directory or a mount source was not what the daemon checked (swapped
+/// between the daemon's check and the mount). Reported as the spawn error.
+fn swapped() -> io::Error {
+    io::Error::from_raw_os_error(libc::ESTALE)
 }
 
 unsafe fn close_from(fd: libc::c_uint) {
     if unsafe { libc::syscall(libc::SYS_close_range, fd, libc::c_uint::MAX, 0) } != 0 {
         for f in fd..1024 {
             unsafe { libc::close(f as libc::c_int) };
+        }
+    }
+}
+
+/// Set close-on-exec on every descriptor from `fd` up. Async-signal-safe.
+pub(crate) fn cloexec_from(fd: libc::c_uint) {
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+    // SAFETY: plain syscalls on descriptor numbers.
+    unsafe {
+        if libc::syscall(libc::SYS_close_range, fd, libc::c_uint::MAX, CLOSE_RANGE_CLOEXEC) != 0 {
+            // Kernels before 5.11.
+            let max = match libc::sysconf(libc::_SC_OPEN_MAX) {
+                n if n > 0 => n.min(1 << 20) as libc::c_int,
+                _ => 1024,
+            };
+            for f in fd as libc::c_int..max {
+                let fl = libc::fcntl(f, libc::F_GETFD);
+                if fl >= 0 {
+                    libc::fcntl(f, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+                }
+            }
         }
     }
 }
@@ -676,6 +874,13 @@ impl ChildPlan {
             if wd < 0 {
                 return Err(err());
             }
+            // Mounted and re-opened by path: make sure both landed on the directory the
+            // daemon opened safely (if not, pivot_root below would fail anyway unless
+            // the path now leads to another mount point, e.g. a symlink to /).
+            if !is_file(wd, self.workdir_id) {
+                libc::close(wd);
+                return Err(swapped());
+            }
             remount(wd, libc::MS_NOSUID | libc::MS_NODEV)?;
 
             for b in &self.binds {
@@ -686,6 +891,12 @@ impl ChildPlan {
                 chk(r)?;
                 // Re-open: the new fd is on the bind mount, which is what we remount.
                 let t = open_beneath(wd, b.rel.as_ptr(), b.dir)?;
+                // The mount's root must be the source the daemon checked: a source
+                // swapped for a symlink in the meantime fails here.
+                if !is_file(t, b.id) {
+                    libc::close(t);
+                    return Err(swapped());
+                }
                 let ro = if b.writable { 0 } else { libc::MS_RDONLY };
                 let r = remount(t, libc::MS_NOSUID | libc::MS_NODEV | ro);
                 libc::close(t);
@@ -909,6 +1120,10 @@ mod tests {
         p
     }
 
+    fn me() -> (u32, u32) {
+        (nix::unistd::getuid().as_raw(), nix::unistd::getgid().as_raw())
+    }
+
     fn mount(source: &Path, target: &str, builtin: bool) -> JailMount {
         JailMount { source: source.into(), target: target.into(), writable: false, builtin }
     }
@@ -921,7 +1136,7 @@ mod tests {
         let spec = JailSpec {
             mounts: vec![mount(&d.join("src"), "/data/deep", false), mount(&d.join("one.conf"), "/one.conf", false)],
         };
-        let (plan, notes) = prepare(&d.join("work"), &spec).unwrap();
+        let (plan, notes) = prepare(&d.join("work"), &spec, me()).unwrap();
         assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(plan.binds.len(), 2);
         let w = d.join("work");
@@ -941,7 +1156,7 @@ mod tests {
         std::fs::create_dir_all(d.join("victim")).unwrap();
         std::os::unix::fs::symlink(d.join("victim"), d.join("work/data")).unwrap();
         let spec = JailSpec { mounts: vec![mount(&d.join("src"), "/data/x", false)] };
-        let e = prepare(&d.join("work"), &spec).err().expect("must refuse");
+        let e = prepare(&d.join("work"), &spec, me()).err().expect("must refuse");
         assert!(format!("{e:#}").contains("symlink"), "{e:#}");
         assert_eq!(std::fs::read_dir(d.join("victim")).unwrap().count(), 0, "nothing created through the link");
         let _ = std::fs::remove_dir_all(&d);
@@ -956,14 +1171,14 @@ mod tests {
         let ok = JailSpec {
             mounts: vec![mount(&d.join("outer"), "/cfg", false), mount(&d.join("file"), "/cfg/present.conf", false)],
         };
-        let (plan, _) = prepare(&d.join("work"), &ok).unwrap();
+        let (plan, _) = prepare(&d.join("work"), &ok, me()).unwrap();
         assert_eq!(plan.binds.len(), 2);
         assert!(!d.join("outer/missing.conf").exists());
 
         let missing = JailSpec {
             mounts: vec![mount(&d.join("outer"), "/cfg", false), mount(&d.join("file"), "/cfg/missing.conf", false)],
         };
-        let e = prepare(&d.join("work"), &missing).err().expect("must refuse");
+        let e = prepare(&d.join("work"), &missing, me()).err().expect("must refuse");
         assert!(format!("{e:#}").contains("must already exist"), "{e:#}");
         assert!(!d.join("outer/missing.conf").exists(), "nothing is created in a mount source");
         let _ = std::fs::remove_dir_all(&d);
@@ -986,7 +1201,7 @@ mod tests {
                 mount(&d.join("host/missing"), "/lib64", true),
             ],
         };
-        let (plan, notes) = prepare(&d.join("work"), &spec).unwrap();
+        let (plan, notes) = prepare(&d.join("work"), &spec, me()).unwrap();
         assert_eq!(plan.binds.len(), 1, "only /usr is bind mounted");
         assert_eq!(std::fs::read_link(d.join("work/bin")).unwrap(), Path::new("usr/bin"));
         assert!(notes.iter().any(|n| n.contains("/etc skipped")), "{notes:?}");
@@ -1001,7 +1216,7 @@ mod tests {
         std::fs::create_dir_all(d.join("work/tmp")).unwrap();
         std::fs::write(d.join("work/tmp/old"), "o").unwrap();
         std::os::unix::fs::symlink(d.join("victim"), d.join("work/tmp/link")).unwrap();
-        prepare(&d.join("work"), &JailSpec::default()).unwrap();
+        prepare(&d.join("work"), &JailSpec::default(), me()).unwrap();
         assert_eq!(std::fs::read_dir(d.join("work/tmp")).unwrap().count(), 0);
         for _ in 0..100 {
             let left = std::fs::read_dir(d.join("work")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(OLD_TMP_PREFIX));
@@ -1015,10 +1230,80 @@ mod tests {
         // tmp replaced by a symlink: removed, recreated as a directory.
         std::fs::remove_dir_all(d.join("work/tmp")).unwrap();
         std::os::unix::fs::symlink(d.join("victim"), d.join("work/tmp")).unwrap();
-        prepare(&d.join("work"), &JailSpec::default()).unwrap();
+        prepare(&d.join("work"), &JailSpec::default(), me()).unwrap();
         assert!(std::fs::symlink_metadata(d.join("work/tmp")).unwrap().is_dir());
         assert!(d.join("victim/keep").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn system_paths_cannot_be_mount_sources() {
+        for src in ["/", "/proc", "/proc/self", "/sys", "/sys/fs/cgroup", "/dev", "/dev/shm", "/run", "/var/run"] {
+            let e = lower("a", true, Some(yaml(&format!("[{{source: {src}, target: /x}}]"))), Some("nobody")).unwrap_err();
+            assert!(format!("{e:#}").contains("not allowed"), "{src}: {e:#}");
+        }
+    }
+
+    #[test]
+    fn prepare_refuses_a_system_directory_as_the_jail_root() {
+        let e = prepare(Path::new("/"), &JailSpec::default(), me()).err().expect("must refuse /");
+        assert!(format!("{e:#}").contains("system directory"), "{e:#}");
+    }
+
+    #[test]
+    fn prepare_refuses_an_ancestor_of_the_working_directory_as_a_source() {
+        let d = scratch("ancestor");
+        let spec = JailSpec { mounts: vec![mount(&d, "/up", false)] };
+        let e = prepare(&d.join("work"), &spec, me()).err().expect("must refuse");
+        assert!(format!("{e:#}").contains("contains the working directory"), "{e:#}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The source lives in a directory a non-root user controls (here /tmp/...): a
+    /// symlink there is refused, not followed to wherever it points.
+    #[test]
+    fn prepare_refuses_a_symlinked_mount_source() {
+        let d = scratch("srclink");
+        std::fs::create_dir_all(d.join("real")).unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("data")).unwrap();
+        let spec = JailSpec { mounts: vec![mount(&d.join("data"), "/data", false)] };
+        let e = prepare(&d.join("work"), &spec, me()).err().expect("must refuse");
+        assert!(format!("{e:#}").contains("symlink"), "{e:#}");
+        assert!(!d.join("work/data").exists(), "no mount point made for a refused source");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A deep /tmp tree (the service controls what it leaves there) is deleted by a
+    /// separate `rm` process, not by a recursive delete in the daemon, whose stack a deep
+    /// enough tree (about 60k levels) overflows.
+    #[test]
+    fn prepare_deletes_an_arbitrarily_deep_old_tmp() {
+        let d = scratch("deep");
+        std::fs::create_dir_all(d.join("work/tmp")).unwrap();
+        let mut cur = safefs::open_dir_safely(&d.join("work/tmp"), false).unwrap();
+        for _ in 0..10_000 {
+            safefs::mkdirat(&cur, OsStr::new("d"), 0o755).unwrap();
+            cur = safefs::open_subdir_nofollow(&cur, OsStr::new("d")).unwrap();
+        }
+        drop(cur);
+        prepare(&d.join("work"), &JailSpec::default(), me()).unwrap();
+        let gone = (0..600).any(|_| {
+            let left = std::fs::read_dir(d.join("work")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(OLD_TMP_PREFIX));
+            if left {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            !left
+        });
+        assert!(gone, "the old tmp was not deleted");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn remount_keeps_the_hosts_mount_flags() {
+        // ST_RDONLY | ST_NOEXEC | ST_VALID(0x20, ignored)
+        assert_eq!(kept_mount_flags(1 | 8 | 0x20), libc::MS_RDONLY | libc::MS_NOEXEC);
+        assert_eq!(kept_mount_flags(2 | 4 | 4096), libc::MS_NOSUID | libc::MS_NODEV | libc::MS_RELATIME);
+        assert_eq!(kept_mount_flags(0), 0);
     }
 
     #[test]

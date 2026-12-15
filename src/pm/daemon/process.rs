@@ -292,7 +292,9 @@ pub(super) fn spawn_launcher_child(cfg: &MasterConfig, def: &AppDefinition) -> a
             }
             let mut lp = build_launch_params_for_app(cfg, def, &argv, Some(def.application.clone()))?;
             if let Some(spec) = &def.jail {
-                let (plan, notes) = crate::pm::jail::prepare(&def.working_directory, spec)
+                let owner = cgroup::service_ids(def.user.as_deref(), def.group.as_deref())?
+                    .ok_or_else(|| anyhow::anyhow!("jail for {}: no service user", def.application))?;
+                let (plan, notes) = crate::pm::jail::prepare(&def.working_directory, spec, owner)
                     .with_context(|| format!("jail for {} (refuse to start)", def.application))?;
                 for n in notes {
                     pm_event("jail", Some(&def.application), n);

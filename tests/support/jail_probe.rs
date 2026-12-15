@@ -15,6 +15,8 @@
 //!                         joined to /dir as is, `..` and all -- the jail is the guard.
 //!   http:host:port:/path  HTTP GET; prints the status code, `EDNS` if the name does not
 //!                         resolve, or the errno
+//!   deep:/dir:levels      create /dir/d/d/d/... `levels` deep
+//!   mountopts:/path       the mount options of the mount at /path (from mountinfo)
 //!   echo:text             print text
 //!   sleep:secs            sleep
 //!   exit:code             exit now
@@ -187,6 +189,34 @@ fn main() {
                 let mut it = rest.splitn(3, ':');
                 let (host, port, path) = (it.next().unwrap_or(""), it.next().unwrap_or("80"), it.next().unwrap_or("/"));
                 format!("http {host}:{port}{path} -> {}", http_get(host, port, path))
+            }
+            "deep" => {
+                let (dir, n) = rest.rsplit_once(':').unwrap_or((rest, "1000"));
+                let n: usize = n.parse().unwrap_or(1000);
+                let r = std::fs::create_dir_all(dir).and_then(|_| std::env::set_current_dir(dir)).and_then(|_| {
+                    for _ in 0..n {
+                        std::fs::create_dir("d")?;
+                        std::env::set_current_dir("d")?;
+                    }
+                    std::env::set_current_dir("/")
+                });
+                match r {
+                    Ok(()) => format!("deep {dir} -> ok"),
+                    Err(e) => format!("deep {dir} -> {}", errno_name(&e)),
+                }
+            }
+            "mountopts" => {
+                let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+                // Fields: id parent major:minor root mount-point options ...; last match wins.
+                let opts = info
+                    .lines()
+                    .filter_map(|l| {
+                        let f: Vec<&str> = l.split(' ').collect();
+                        (f.get(4) == Some(&rest)).then(|| f.get(5).unwrap_or(&"").to_string())
+                    })
+                    .last()
+                    .unwrap_or_else(|| "not a mount".into());
+                format!("mountopts {rest} -> {opts}")
             }
             "echo" => rest.to_string(),
             "sleep" => {
