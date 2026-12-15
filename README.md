@@ -403,8 +403,27 @@ restart_policy:
     duration: 1m                # restart budget window; supports ms/s/m/h
 
 global:
-  enabled: true                 # if false: daemon won’t auto-start (but you can still pmctl start --force)
+  enabled: true                 # if false: never started or restarted by the daemon; only
+                                # `pmctl start --force` runs it, unsupervised
+  auto_start: true              # if false: not started on daemon boot or `pmctl update`, but a
+                                # plain `pmctl start` works and the running service is fully
+                                # supervised (restart_policy applies). Services only; rejected
+                                # with `process.schedule`.
 ```
+
+`auto_start: false` is for services you want defined and ready but bring up by hand.
+Once started, the operator's start is honored:
+
+| Event | `auto_start: false` service |
+|---|---|
+| Daemon boot, host reboot, `pmctl update` | Stays down if it was down |
+| `pmctl start` / web UI Start | Starts, no `--force` needed |
+| Crash while running | Restarted per `restart_policy` |
+| Definition edited, then `pmctl update` | Restarted if running, left down if not |
+| Daemon killed or crashed while it runs | Kept: the new daemon restarts it to reattach its logs |
+| Clean daemon stop (SIGTERM), then start | Stays down (the stop stopped it) |
+
+`pmctl status` shows such services as `manual`, the web UI as "Manual".
 
 ### Cron / scheduling
 
