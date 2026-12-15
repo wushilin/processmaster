@@ -909,6 +909,16 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
             // Returns only in the process that execs the service, inside the jail.
             if let Some(j) = jail.as_deref() {
                 j.enter()?;
+                // A fresh, empty session keyring instead of the daemon's (whose keys
+                // the service would otherwise possess). Made while still root, so it
+                // is not charged to the service user's key quota, which the service
+                // could fill to make every later start fail.
+                const KEYCTL_JOIN_SESSION_KEYRING: libc::c_long = 1;
+                if libc::syscall(libc::SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, std::ptr::null::<libc::c_char>()) < 0
+                    && *libc::__errno_location() != libc::ENOSYS
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
 
             // Drop privileges if requested. Everything below is a bare syscall: no
@@ -950,14 +960,6 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
                 // opens are all O_CLOEXEC, but the daemon may have inherited others.
                 // Mark, not close: std's exec-error pipe must stay open until exec.
                 crate::pm::jail::cloexec_from(3);
-                // A fresh, empty session keyring of the service user's own, instead of
-                // the daemon's (whose keys the service would otherwise possess).
-                const KEYCTL_JOIN_SESSION_KEYRING: libc::c_long = 1;
-                if libc::syscall(libc::SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, std::ptr::null::<libc::c_char>()) < 0
-                    && *libc::__errno_location() != libc::ENOSYS
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
             }
             Ok(())
         });

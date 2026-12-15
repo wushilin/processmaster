@@ -531,17 +531,24 @@ How it works, and what it guarantees:
   and moves the old `tmp/` away. Nothing there follows a symlink: a mount point the service
   replaced with a symlink makes the start fail instead. The daemon never reads a whole
   directory the service controls into memory (however many entries it has).
-- The new `tmp/` (root-owned, mode 1777) is created by the jail's init inside the new mount
-  namespace, by descriptor; the daemon never creates or `chmod`s it by name, so the
-  service cannot swap another directory in to have root change its mode.
+- The new `tmp/` (mode 0700, owned by the service user) is created by the jail's init inside
+  the new mount namespace and chowned by descriptor after checking it is the directory just
+  created; the daemon never creates, `chmod`s or `chown`s it by name, so the service cannot
+  swap another directory in to have root change it. Not being world-writable, other host
+  users cannot put files in it either.
 - The previous run's `tmp/` is renamed to `.pm-tmp-old-<number>` and deleted in the
   background by `rm -rf` running **as the service user** at the lowest CPU priority, not by
   the daemon: the service decides what is in it (an arbitrarily deep tree, files it keeps
   adding), so the deletion can only remove what the service user could remove anyway.
   At most one cleaner runs per service, in batches of 16 with a 10-minute limit each, and
-  only names the daemon generated are touched. Files the service user cannot delete (e.g.
-  put there by root) stay in `.pm-tmp-old-*` until removed by hand. The cleaner runs
-  outside the service's cgroup, so its CPU time is not charged to the service.
+  only names the daemon generated are touched. Copies it cannot delete (files put there by
+  root, or a directory the service made unreadable with `chmod 000`) are logged, skipped,
+  and stay until removed by hand; they do not stop the others from being deleted. The
+  cleaner runs outside the service's cgroup (a process there would count as the service
+  running), so the service's `cpu`, `memory` and `io` limits do not apply to it; instead it
+  runs at the lowest CPU and I/O priority (`nice 19`, idle I/O class) with 512 MiB of
+  address space. A directory with so many entries that `rm` needs more fails and is logged
+  like an undeletable copy.
 - The launcher enters private mount, PID, IPC and UTS namespaces, bind-mounts
   everything (`nosuid`, `nodev`, read-only unless `writable`; flags the host mount already
   has, such as `ro` or `noexec`, are kept, so `writable: true` cannot make a read-only host
@@ -549,9 +556,10 @@ How it works, and what it guarantees:
   working directory. Only then does it switch to the service user, with `no_new_privs` set
   (setuid binaries cannot regain privileges), joins a fresh session keyring (the daemon's
   keys stay out of reach), and execs the command.
-- Binds are not recursive: if a source has other filesystems mounted below it, the jail
-  sees the directories underneath those mounts (what the mounts hide on the host), not
-  the mounted filesystems. Mount each such filesystem explicitly if the service needs it.
+- Binds are not recursive, and that includes the working directory itself: if it or a
+  source has other filesystems mounted below it, the jail sees the directories underneath
+  those mounts (what the mounts hide on the host), not the mounted filesystems, and writes
+  land there. Mount each such filesystem explicitly if the service needs it.
 - A mount inside another mount (e.g. `- { source: /srv/myapp-conf/hosts, target: /etc/hosts }`
   with `$essential`) needs the path to exist in the outer mount's source (`/etc/hosts` does).
 - `stop_command` runs **inside the running jail** (same files, same PIDs, so
@@ -597,8 +605,18 @@ Security notes:
   CVE-2024-21626; `jail_does_not_pass_on_descriptors_the_daemon_inherited` tests this).
 - **Supplementary groups are kept.** The service keeps the groups of its user (except
   `root`, which is refused). Inside the jail most powerful groups are inert (`disk` and
-  `kmem` have no devices in the jail's `/dev`, `docker` has no socket unless you mount it),
-  but group permissions on mounted paths apply as usual.
+  `kmem` have no devices in the jail's `/dev`, `docker` has no socket unless you mount the
+  directory holding it, e.g. `/run/docker`; a socket file itself cannot be a source), but
+  group permissions on mounted paths apply as usual.
+- **Prefer a root-owned working directory.** If the service user owns the working
+  directory, it can replace the `$essential` symlinks (`bin`, `lib64`, ...) with its own
+  directories; the next start then skips those mounts, and `stop_command` runs the
+  service's own binaries. Still as the same user, so nothing is gained, but it is
+  confusing. A root-owned working directory with writable subdirectories (`data/`, `logs/`)
+  avoids it.
+- **What the jail can see of the host.** `/proc` is the jail's, but `/proc/self/mountinfo`
+  shows the host paths of the mounts, `/proc/self/cgroup` the service's cgroup, and
+  `/proc/1/cmdline` the daemon's command line (the jail's init is a fork of it).
 - **Kernel bugs are not covered.** A kernel privilege escalation reachable by any user
   (Dirty COW CVE-2016-5195, Dirty Pipe CVE-2022-0847, which wrote into read-only files)
   works from inside the jail as well, as it does from a container without seccomp. Keep the
@@ -616,6 +634,9 @@ Limits:
   (`shm_open`, `sem_open`, Python `multiprocessing` locks) fail. `/dev` is reserved, so
   `jail_mounts` cannot add them.
 - No seccomp filter: system calls are not restricted beyond what a non-root user may do.
+- File capabilities do not work in a jail: `no_new_privs` stops `execve` from granting them,
+  so a binary given `cap_net_bind_service` (`add_net_bind_capability`) cannot bind ports
+  below 1024 when jailed.
 - Not for container services (they have their own isolation).
 
 ## Container services (podman)

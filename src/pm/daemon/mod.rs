@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 mod admin;
 mod appstate;
 mod defs;
-mod events;
+pub(crate) mod events;
 mod flags;
 mod handlers;
 mod host_setup;

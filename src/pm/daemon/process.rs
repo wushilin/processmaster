@@ -317,7 +317,10 @@ pub(super) fn spawn_launcher_child(cfg: &MasterConfig, def: &AppDefinition) -> a
     // not close fd 0, so without this a daemon started from a terminal leaks that
     // terminal to every supervised service.
     cmd.stdin(Stdio::null());
-    let mut child = match cmd.spawn() {
+    let spawned = spawn_watchdog(&lp.cgroup_dir, Instant::now() + START_SPAWN_LIMIT, &def.application, "start", "the service");
+    let spawn = cmd.spawn();
+    spawned.store(true, std::sync::atomic::Ordering::Release);
+    let mut child = match spawn {
         Ok(c) => c,
         Err(e) => {
             // `Command::spawn` may fail due to exec errors OR due to `pre_exec` errors.
@@ -715,6 +718,39 @@ pub(super) fn build_launch_params_for_app(
     Ok(lp)
 }
 
+/// How long a service's process may take from fork to exec before its cgroup is killed.
+const START_SPAWN_LIMIT: Duration = Duration::from_secs(60);
+
+/// spawn() blocks until the child has exec'd, and the child runs as the service user for
+/// a few syscalls before that, so another process of that user can SIGSTOP it there and
+/// hang the caller. Kill the cgroup at `deadline` unless the returned flag was set
+/// (spawn returned) by then; SIGKILL ends a stopped child too.
+fn spawn_watchdog(
+    cgroup_dir: &Path,
+    deadline: Instant,
+    app: &str,
+    component: &'static str,
+    what: &'static str,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = spawned.clone();
+    let kill = cgroup_dir.join("cgroup.kill");
+    let app = app.to_string();
+    std::thread::spawn(move || {
+        while Instant::now() < deadline {
+            if flag.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if !flag.load(std::sync::atomic::Ordering::Acquire) {
+            pm_event(component, Some(&app), format!("{what} did not start by the deadline; killing the cgroup"));
+            let _ = fs::write(&kill, "1\n");
+        }
+    });
+    spawned
+}
+
 pub(super) fn run_stop_command_in_context(
     cfg: &MasterConfig,
     def: &AppDefinition,
@@ -752,28 +788,7 @@ pub(super) fn run_stop_command_in_context(
         cmd.stderr(Stdio::null());
     }
 
-    // spawn() itself can block: it waits until the child has exec'd, and the child runs
-    // as the service user for a few syscalls before that, so the service can SIGSTOP it
-    // there. Kill the cgroup at the deadline even then (the caller would, but it is
-    // stuck in this spawn); SIGKILL ends a stopped child too.
-    let spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
-        let spawned = spawned.clone();
-        let kill = lp.cgroup_dir.join("cgroup.kill");
-        let app = def.application.clone();
-        std::thread::spawn(move || {
-            while Instant::now() < stop_deadline {
-                if spawned.load(std::sync::atomic::Ordering::Acquire) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if !spawned.load(std::sync::atomic::Ordering::Acquire) {
-                pm_event("stop", Some(&app), "stop_command did not start by the deadline; killing the cgroup");
-                let _ = fs::write(&kill, "1\n");
-            }
-        });
-    }
+    let spawned = spawn_watchdog(&lp.cgroup_dir, stop_deadline, &def.application, "stop", "stop_command");
     let spawn = cmd.spawn();
     spawned.store(true, std::sync::atomic::Ordering::Release);
     let mut child = spawn.with_context(|| format!("spawn stop_command app={}", def.application))?;
