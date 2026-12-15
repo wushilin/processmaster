@@ -565,6 +565,9 @@ pub(crate) struct LaunchParams {
     pub(crate) leaf: String,
     /// Run inside a jail (a new one, or the running one of the service).
     pub(crate) jail: Option<std::sync::Arc<crate::pm::jail::Launch>>,
+    /// Keep `CAP_NET_BIND_SERVICE` through the switch to `user` and pass it on through
+    /// exec as an ambient capability.
+    pub(crate) net_bind_service: bool,
 }
 
 impl LaunchParams {
@@ -581,6 +584,7 @@ impl LaunchParams {
             resources: Resources::default(),
             leaf: "run".to_string(),
             jail: None,
+            net_bind_service: false,
         }
     }
 }
@@ -877,6 +881,14 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
         );
     }
     let jail = p.jail.clone();
+    let net_bind_service = p.net_bind_service;
+    if net_bind_service {
+        anyhow::ensure!(nix::unistd::geteuid().is_root(), "net_bind_service needs processmaster to run as root");
+        anyhow::ensure!(
+            creds.as_ref().is_some_and(|c| c.uid != 0),
+            "net_bind_service needs a non-root service user"
+        );
+    }
 
     // Preflight in parent: ensure we can at least open cgroup.procs for write.
     // This does NOT move the parent into the cgroup (only writing a pid would).
@@ -937,6 +949,10 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
                 if libc::setgid(c.gid) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // Keep the permitted set through setuid, to pick one capability from it.
+                if net_bind_service && libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 if libc::setuid(c.uid) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -948,6 +964,9 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
                     || libc::getegid() != c.gid
                 {
                     return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                if net_bind_service {
+                    keep_only_net_bind_service()?;
                 }
             }
             if jail.is_some() {
@@ -966,6 +985,54 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
     }
 
     Ok(cmd)
+}
+
+/// After setuid with keep-caps: reduce the permitted set to `CAP_NET_BIND_SERVICE` and
+/// make it ambient, so the service gets it at exec (an ordinary binary's capabilities
+/// come from the ambient set; `no_new_privs` does not block this, nothing is gained).
+/// Checked by reading back: if anything else were left permitted, the service could
+/// raise it. Async-signal-safe (bare syscalls).
+///
+/// # Safety
+/// Only call from a `pre_exec` hook, after setuid.
+unsafe fn keep_only_net_bind_service() -> std::io::Result<()> {
+    const CAP_NET_BIND_SERVICE: u32 = 10;
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: libc::c_int,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, PartialEq)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let bit = 1u32 << CAP_NET_BIND_SERVICE;
+    let want = [Data { effective: 0, permitted: bit, inheritable: bit }, Data::default()];
+    let mut hdr = Header { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    unsafe {
+        if libc::syscall(libc::SYS_capset, &mut hdr as *mut Header, want.as_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut got = [Data::default(); 2];
+        let mut hdr = Header { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+        if libc::syscall(libc::SYS_capget, &mut hdr as *mut Header, got.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if got != want {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        if libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_RAISE, CAP_NET_BIND_SERVICE as libc::c_ulong, 0, 0) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::prctl(libc::PR_SET_KEEPCAPS, 0, 0, 0, 0) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// The numeric uid/gid a service runs as (`process.user` / `process.group`).

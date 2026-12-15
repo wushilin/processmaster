@@ -291,6 +291,7 @@ pub(super) fn spawn_launcher_child(cfg: &MasterConfig, def: &AppDefinition) -> a
                 let _ = fs::write(&oom_group, "0\n");
             }
             let mut lp = build_launch_params_for_app(cfg, def, &argv, Some(def.application.clone()))?;
+            lp.net_bind_service = def.net_bind_service;
             if let Some(spec) = &def.jail {
                 let owner = cgroup::service_ids(def.user.as_deref(), def.group.as_deref())?
                     .ok_or_else(|| anyhow::anyhow!("jail for {}: no service user", def.application))?;

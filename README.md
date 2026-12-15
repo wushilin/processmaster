@@ -458,6 +458,31 @@ Environment values support indirections for secrets/config blobs:
 - `@base64://...`
 - `@hex://...`
 
+### Ports below 1024 (`process.net_bind_service`)
+
+```yaml
+process:
+  user: www                  # required, and not root
+  net_bind_service: true     # may bind ports below 1024
+```
+
+The service starts with `CAP_NET_BIND_SERVICE` and no other capability. The launcher keeps
+it through the switch to `user` and passes it on as an *ambient* capability, so it applies
+to whatever binary `start_command` runs, and works in a jail. This differs from
+`add_net_bind_capability` (provisioning, below), which sets the capability on one binary
+file:
+
+| | `add_net_bind_capability` (file) | `net_bind_service` (ambient) |
+|---|---|---|
+| Attached to | one binary (lost when the file is replaced, e.g. on upgrade) | the service |
+| Who gets it | whoever runs that binary | the service and every program it runs (a wrapper script, workers, a shell) |
+| In a jail | **does not work** (`no_new_privs`, `nosuid` mounts) | works |
+
+Either way it is the same capability with the same reach: the network is the host's, so the
+service may bind **any** free port below 1024, not only its own. A program that drops
+capabilities after binding (many servers do) gives it up; processmaster cannot make it.
+`stop_command` does not get it.
+
 ## Jails (`process.jail`)
 
 A jailed service sees its **working directory as `/`** and nothing of the host except what
@@ -636,7 +661,8 @@ Limits:
 - No seccomp filter: system calls are not restricted beyond what a non-root user may do.
 - File capabilities do not work in a jail: `no_new_privs` stops `execve` from granting them,
   so a binary given `cap_net_bind_service` (`add_net_bind_capability`) cannot bind ports
-  below 1024 when jailed.
+  below 1024 when jailed. Use `net_bind_service: true` instead (see above;
+  `jail_net_bind_service_allows_privileged_ports_and_nothing_else` tests it).
 - Not for container services (they have their own isolation).
 
 ## Container services (podman)
@@ -913,6 +939,9 @@ provisioning:
     mode: "0755"
     add_net_bind_capability: true   # runs: setcap cap_net_bind_service=+ep ./bin/myserver
 ```
+
+(For jailed services, and generally to avoid re-applying it after each upgrade, prefer
+`process.net_bind_service: true`; see "Ports below 1024".)
 
 Root requirements:
 

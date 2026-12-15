@@ -187,6 +187,18 @@ fn main() {
                 let _ = out.flush();
                 serve(rest);
             }
+            "bind" => {
+                let port: u16 = rest.parse().unwrap_or(0);
+                match std::net::TcpListener::bind(("0.0.0.0", port)) {
+                    Ok(_) => format!("bind {port} -> ok"),
+                    Err(e) => format!("bind {port} -> {}", errno_name(&e)),
+                }
+            }
+            "caps" => {
+                let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+                let f = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)).map(str::trim).unwrap_or("?").to_string();
+                format!("caps -> prm={} eff={} amb={}", f("CapPrm:"), f("CapEff:"), f("CapAmb:"))
+            }
             "http" => {
                 let mut it = rest.splitn(3, ':');
                 let (host, port, path) = (it.next().unwrap_or(""), it.next().unwrap_or("80"), it.next().unwrap_or("/"));

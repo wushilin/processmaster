@@ -1016,6 +1016,40 @@ fn jail_has_its_own_ipc_and_uts_namespaces() {
     assert_eq!(result(&out, "readlink /proc/self/ns/net"), host("net"), "{out}");
 }
 
+/// A free port below 1024 (bound and released by the test, as root).
+fn free_privileged_port() -> u16 {
+    (600..1000)
+        .find(|&p| std::net::TcpListener::bind(("0.0.0.0", p)).is_ok())
+        .expect("a free port below 1024")
+}
+
+/// `net_bind_service: true` lets a jailed non-root service bind a port below 1024
+/// (file capabilities cannot: `no_new_privs`), with that one capability and nothing
+/// else; without it the bind is refused.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_net_bind_service_allows_privileged_ports_and_nothing_else() {
+    let port = free_privileged_port();
+    let bind = format!("bind:{port}");
+    let ops = [bind.as_str(), "caps", "echo:END"];
+    {
+        let h = Harness::start(
+            Service::jailed_probe(&ops, "").process_extra("  net_bind_service: true\n").setup(install_probe),
+        );
+        let out = h.probe_output();
+        assert_eq!(result(&out, &format!("bind {port}")), "ok", "{out}");
+        assert_eq!(
+            result(&out, "caps"),
+            "prm=0000000000000400 eff=0000000000000400 amb=0000000000000400",
+            "{out}"
+        );
+    }
+    let h = Harness::start(Service::jailed_probe(&ops, "").setup(install_probe));
+    let out = h.probe_output();
+    assert_eq!(result(&out, &format!("bind {port}")), "EACCES", "{out}");
+    assert_eq!(result(&out, "caps"), "prm=0000000000000000 eff=0000000000000000 amb=0000000000000000", "{out}");
+}
+
 /// A service that SIGSTOPs everything it can reach (including the stop_command, which
 /// joins its jail) must still be stopped by the deadline.
 ///

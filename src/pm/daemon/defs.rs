@@ -369,6 +369,7 @@ pub(super) fn build_auto_service_def(
         provisioning: vec![],
         container: None,
         jail: None,
+        net_bind_service: false,
         source_file: Some(source_file),
         source_mtime_ms,
     })

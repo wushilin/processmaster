@@ -351,6 +351,11 @@ pub struct AppDefinition {
     #[serde(default)]
     pub jail: Option<crate::pm::jail::JailSpec>,
 
+    /// `process.net_bind_service`: start the service with `CAP_NET_BIND_SERVICE` as an
+    /// ambient capability (bind ports below 1024 as a non-root user; works in a jail).
+    #[serde(default)]
+    pub net_bind_service: bool,
+
     #[serde(skip)]
     pub source_file: Option<PathBuf>,
 
@@ -643,6 +648,9 @@ pub(crate) struct ProcessSection {
     /// Host paths visible in the jail (`$essential`, `/path`, or `{source, target, writable}`).
     #[serde(default)]
     jail_mounts: Option<crate::pm::jail::JailMountsYaml>,
+    /// See `AppDefinition::net_bind_service`.
+    #[serde(default)]
+    net_bind_service: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1164,6 +1172,12 @@ impl AppConfigFile {
             anyhow::ensure!(n >= 1, "service {application}: resources.max_pids must be at least 1");
         }
         let jail = crate::pm::jail::lower(&application, process.jail, process.jail_mounts, process.user.as_deref())?;
+        if process.net_bind_service {
+            anyhow::ensure!(
+                !matches!(process.user.as_deref().map(str::trim), None | Some("") | Some("root") | Some("0")),
+                "service {application}: process.net_bind_service needs a non-root process.user (root can bind any port already)"
+            );
+        }
         if let Some(g) = process.stop_grace_period_ms {
             anyhow::ensure!(
                 g <= MAX_DURATION_MS,
@@ -1209,6 +1223,7 @@ impl AppConfigFile {
             provisioning,
             container,
             jail,
+            net_bind_service: process.net_bind_service,
             source_file,
             source_mtime_ms: None,
         })
@@ -1642,6 +1657,17 @@ process:
         }
         let err = parse_auto("application: web\nprocess:\n  environment: FOO=bar\n").unwrap_err();
         assert!(format!("{err:#}").contains("must be a map"), "{err:#}");
+    }
+
+    #[test]
+    fn net_bind_service_needs_a_non_root_user() {
+        let base = "application: web\nprocess:\n  start_command: [./srv]\n  net_bind_service: true\n";
+        for user in ["", "  user: root\n", "  user: '0'\n"] {
+            let err = parse_auto(&format!("{base}{user}")).unwrap_err();
+            assert!(format!("{err:#}").contains("net_bind_service"), "{user:?}: {err:#}");
+        }
+        assert!(parse_auto(&format!("{base}  user: nobody\n")).unwrap().net_bind_service);
+        assert!(!parse_auto("application: web\nprocess:\n  start_command: [./srv]\n").unwrap().net_bind_service);
     }
 
     #[test]
