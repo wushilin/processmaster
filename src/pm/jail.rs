@@ -1667,7 +1667,9 @@ mod tests {
             ],
         };
         let (plan, notes) = prepare(&d.join("work"), &spec, me()).unwrap();
-        assert_eq!(plan.binds.len(), 1, "only /usr is bind mounted");
+        // (Plus the host's resolver directory under /run, on systemd-resolved hosts.)
+        let binds = plan.binds.iter().filter(|b| !b.rel.as_bytes().starts_with(b"run/")).count();
+        assert_eq!(binds, 1, "only /usr is bind mounted");
         assert_eq!(std::fs::read_link(d.join("work/bin")).unwrap(), Path::new("usr/bin"));
         assert!(notes.iter().any(|n| n.contains("/etc skipped")), "{notes:?}");
         let _ = std::fs::remove_dir_all(&d);

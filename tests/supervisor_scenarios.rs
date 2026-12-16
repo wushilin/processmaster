@@ -792,10 +792,14 @@ fn jail_with_essential_and_explicit_mounts_enforces_read_only() {
     let out = h.probe_output();
 
     let mut want: Vec<&str> = vec!["data", "dev", "jail_probe", "locked", "proc", "ro", "tmp"];
-    for p in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"] {
+    for p in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/etc"] {
         if std::fs::symlink_metadata(p).is_ok() {
             want.push(&p[1..]);
         }
+    }
+    // systemd-resolved & co.: /etc/resolv.conf links into /run, which $essential mounts.
+    if std::fs::canonicalize("/etc/resolv.conf").is_ok_and(|p| p.starts_with("/run/")) {
+        want.push("run");
     }
     want.sort();
     assert_eq!(without_logs(result(&out, "ls /")), want.join(" "), "{out}");
