@@ -827,9 +827,15 @@ fn jail_with_essential_and_explicit_mounts_enforces_read_only() {
     assert_eq!(result(&out, "write /locked/x"), "EACCES");
     assert_eq!(result(&out, "write /newfile"), "ok");
 
-    for p in ["/home", "/root", "/var", "/run", "/opt"] {
+    for p in ["/home", "/root", "/var", "/opt"] {
         assert_eq!(result(&out, &format!("ls {p}")), "ENOENT", "{p} must not be visible");
     }
+    // /run only holds the path to the resolver's directory, when the host's
+    // /etc/resolv.conf links into it (systemd-resolved & co.).
+    let resolver = std::fs::canonicalize("/etc/resolv.conf")
+        .ok()
+        .and_then(|p| p.strip_prefix("/run/").ok().and_then(|r| r.iter().next()).map(|c| c.to_string_lossy().into_owned()));
+    assert_eq!(result(&out, "ls /run"), resolver.as_deref().unwrap_or("ENOENT"), "only the resolver directory in /run");
 }
 
 /// A dynamically linked program (the host's /bin/sh) runs with `$essential`.
