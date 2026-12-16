@@ -544,6 +544,7 @@ process:
     HOME: /                             # caddy keeps certificates under $HOME/.local/share
   jail_mounts:
     - $essential                        # /usr /bin /lib ... /etc, read-only
+    # - /run/systemd/resolve            # on Ubuntu (systemd-resolved), for DNS (ACME)
 ```
 
 If the web server is compromised, the attacker is a non-root user who sees `/srv/caddy`,
@@ -676,6 +677,7 @@ What does my program need mounted? Start from nothing and add what it reads. Tes
 | Static binary (Rust `*-musl`, Go `CGO_ENABLED=0`) serving HTTP or files | none | Listening and accepting work without any file; the host reaches it on its port (shared network). Add a read-only mount for content it serves. |
 | Static binary calling out by IP address | none | The network works without files. |
 | Static binary calling out by **name** | `/etc/resolv.conf`, `/etc/hosts` | Without them names do not resolve, not even `localhost`. |
+| Anything resolving names with `$essential` on a **systemd-resolved** host (Ubuntu) | also `/run/systemd/resolve` | There `/etc/resolv.conf` is a symlink to `/run/systemd/resolve/stub-resolv.conf`, and `$essential` mounts `/etc` but not `/run`, so the link dangles and names do not resolve. Mounting `/etc/resolv.conf` on its own (without `$essential`) follows the link and needs nothing more. |
 | Any program making **HTTPS** calls with the system CA store | the CA store: `/etc/pki` (RHEL/EL), `/etc/ssl/certs` (Debian) | Without it, certificate verification fails. On EL, `/etc/pki/tls/certs/ca-bundle.crt` is a symlink into `/etc/pki/ca-trust`, so mounting only `/etc/pki/tls/certs` leaves it dangling: mount `/etc/pki`. Programs that bundle their roots (e.g. rustls with `webpki-roots`) need nothing. |
 | Program that shows local time | `/etc/localtime` | Otherwise UTC, silently. |
 | Dynamically linked program, shell script, Java, Python | `$essential` | The loader (`/lib64/ld-linux-*`), shared libraries, `/bin/sh`. Without it exec fails with "No such file or directory", although the file is there. |

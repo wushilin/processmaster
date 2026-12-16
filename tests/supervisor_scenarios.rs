@@ -1047,7 +1047,15 @@ fn jail_https_client_needs_the_ca_bundle() {
         eprintln!("SKIP: the host cannot reach www.google.com:80");
         return;
     }
-    let curl = |mounts: &'static str| {
+    // On systemd-resolved hosts /etc/resolv.conf is a symlink into /run, which
+    // $essential does not mount: mount the directory it points into as well.
+    let resolv_dir = std::fs::canonicalize("/etc/resolv.conf")
+        .ok()
+        .filter(|p| !p.starts_with("/etc"))
+        .and_then(|p| p.parent().map(|d| format!("    - {}\n", d.display())))
+        .unwrap_or_default();
+    let curl = |mounts: &str| {
+        let mounts = format!("{mounts}{resolv_dir}");
         let mut svc = Service::new("unused").policy("never").setup(|dir| {
             install_probe(dir);
             std::fs::create_dir_all(dir.join("empty")).unwrap();
@@ -1058,7 +1066,7 @@ fn jail_https_client_needs_the_ca_bundle() {
         svc.process_extra(&format!("  user: nobody\n  jail: true\n{mounts}"))
     };
 
-    let h = Harness::start(curl("  jail_mounts: $essential\n"));
+    let h = Harness::start(curl("  jail_mounts:\n    - $essential\n"));
     let out = h.probe_output();
     assert!(out.contains("exit=0") && out.contains("code=200"), "{out}");
     drop(h);
