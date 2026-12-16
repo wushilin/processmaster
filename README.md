@@ -21,7 +21,7 @@ It runs on ubuntu 22, ubuntu 24, redhat 8 and any cgroup v2 supported platform.
 - Auto restart failed daemons. Subject to a tolerance (Max of X failure in Y minutes, if exceeded, service marked as failed and won't restart again but you can set X to a huge number to keep restarting, if you like)
 - Supports background task. Foreground background, forking, do whatever you want! thanks to cgroup API, we know how to stop it, we know what is running under your service!
 - Runs container images too (podman), with the same cgroup limits, deterministic stop, logging, restart and cron as any other service
-- **Jailed services (chroot-like, but stronger)**: `jail: true` runs a service with its working directory as `/`, in its own mount, PID, IPC and UTS namespaces. It sees only what you mount in (read-only by default), its own processes, a minimal `/dev` and a private `/tmp` wiped on every start, and runs as a non-root user with `no_new_privs`. No image, no container runtime: ideal for web servers and other network-facing services. See [Jails](#jails-processjail)
+- **Jailed services (chroot-like, but stronger)**: `jail: true` runs a service with its working directory as `/`, in its own mount, PID, IPC and UTS namespaces. It sees only what you mount in (read-only by default), its own processes, a minimal `/dev` (with a private `/dev/shm`) and a private `/tmp` wiped on every start, and runs as a non-root user with `no_new_privs`. No image, no container runtime: ideal for web servers and other network-facing services. See [Jails](#jails-processjail)
 - **Ports below 1024 without root**: `net_bind_service: true` gives a non-root service exactly `CAP_NET_BIND_SERVICE` and nothing else, jailed or not. No `setcap` on the binary needed. See [Ports below 1024](#ports-below-1024-processnet_bind_service)
 - Modern, well maintained
 
@@ -525,7 +525,8 @@ A processmaster jail adds:
 - **Never root**: a non-root `user` is required, all capabilities are dropped and
   `no_new_privs` is set, so setuid binaries and file capabilities do nothing. The only
   exception you can opt into is binding ports below 1024 (`net_bind_service: true`).
-- **A private `/tmp`** wiped before every start, and a minimal read-only `/dev`.
+- **A private `/tmp`** wiped before every start, a minimal read-only `/dev`, and a
+  private `/dev/shm`.
 - **The same supervision as every service**: cgroup limits, deterministic stop (the whole
   jail is killed), logs, restarts, cron and `stop_command` (which runs inside the jail).
 
@@ -544,7 +545,6 @@ process:
     HOME: /                             # caddy keeps certificates under $HOME/.local/share
   jail_mounts:
     - $essential                        # /usr /bin /lib ... /etc, read-only
-    # - /run/systemd/resolve            # on Ubuntu (systemd-resolved), for DNS (ACME)
 ```
 
 If the web server is compromised, the attacker is a non-root user who sees `/srv/caddy`,
@@ -559,7 +559,7 @@ process:
   start_command: ["./bin/myapp"]        # paths as seen inside the jail
   jail: true
   jail_mounts:                          # optional; omit for nothing extra
-    - $essential                        # /usr /bin /sbin /lib /lib64 /etc, read-only
+    - $essential                        # /usr /bin /sbin /lib* /etc, read-only
     - /opt/jdk                          # host /opt/jdk -> /opt/jdk, read-only
     - { source: /xfsdata/data, target: /mydata, writable: true }
 ```
@@ -572,21 +572,53 @@ What the service sees:
 | `jail_mounts` entries | Host paths, **read-only** unless `writable: true` |
 | `/proc` | Its own: the service is in its own PID namespace and sees only its own processes |
 | `/dev` | `null`, `zero`, `full`, `random`, `urandom` and the `fd`/`stdin`/`stdout`/`stderr` links, read-only |
+| `/dev/shm` | Its own empty tmpfs (mode 1777, `nosuid,nodev,noexec`) for POSIX shared memory and semaphores; what is stored there counts against the service's memory (`max_memory`) |
 | `/tmp` | `<working_directory>/tmp`, **emptied before every start** (a `tmp/` that was there before the first jailed start is kept aside as `tmp.pm-kept-<number>`, never deleted) |
 | Anything else (`/home`, `/root`, `/var`, `/run`, other services) | Not there |
 
 `jail_mounts` entries:
 
-- `$essential`: the built-in set `/usr /bin /sbin /lib /lib64 /etc`, read-only. Enough for
-  dynamically linked programs, shells and interpreters. Paths the host does not have are
-  skipped; where `/lib` etc. are symlinks on the host (`/lib -> usr/lib`), the symlink is
-  recreated. A built-in never covers something the working directory already has: if your
-  app has its own non-empty `etc/` or `bin/`, that one wins and the built-in is skipped (logged).
+- `$essential`: the built-in set `/usr /bin /sbin /lib /lib64 /lib32 /libx32 /etc`,
+  read-only. Enough for dynamically linked programs, shells and interpreters. Paths the
+  host does not have are skipped; where `/lib` etc. are symlinks on the host
+  (`/lib -> usr/lib`), the symlink is recreated. A built-in never covers something the
+  working directory already has: if your app has its own non-empty `etc/` or `bin/`, that
+  one wins and the built-in is skipped (logged). When the host's `/etc/resolv.conf` is a
+  symlink into `/run` (systemd-resolved, NetworkManager, resolvconf, netconfig),
+  `$essential` also mounts that directory read-only (e.g. `/run/systemd/resolve`), checked
+  at every start, so DNS works.
 - `/path`: host `/path` at the same path, read-only. A file or a directory.
 - `{source, target, writable}`: mount `source` at `target`. `writable: true` only lifts
   the read-only mount; normal file permissions still decide (no uid mapping: the service
   user inside is the same user outside). A data directory therefore needs to be writable
   by the service user on the host (e.g. `chown`, or `provisioning:`).
+
+What `$essential` covers, by distribution and architecture:
+
+| | Loader and libraries | Covered by |
+|---|---|---|
+| RHEL, Rocky, Alma, Fedora, CentOS Stream, Amazon Linux | `/lib64/ld-linux-x86-64.so.2` (x86_64), `/lib/ld-linux-aarch64.so.1` (aarch64), libraries in `/usr/lib64`; `/lib`, `/lib64`, `/bin`, `/sbin` are symlinks into `/usr` | symlinks recreated, `/usr` |
+| Debian, Ubuntu (merged `/usr` or not) | `/lib64/ld-linux-x86-64.so.2` (amd64), `/lib/ld-linux.so.2` (i386), `/lib/ld-linux-aarch64.so.1` (arm64), `/lib/ld-linux-armhf.so.3` (armhf); libraries in `/lib/<triplet>` and `/usr/lib/<triplet>`; 32-bit and x32 multilib in `/lib32`, `/libx32` | `/lib`, `/lib64`, `/lib32`, `/libx32`, `/usr` |
+| Arch, openSUSE | under `/usr` (older openSUSE: real `/lib`, `/lib64`), top-level symlinks | symlinks recreated, `/usr` |
+| Alpine (musl) | `/lib/ld-musl-<arch>.so.1` | `/lib`, `/usr` |
+| Any | CA certificates (`/etc/pki`, `/etc/ssl`, `/etc/ca-certificates`, `/usr/share/ca-certificates`, `/usr/local/share/ca-certificates`), time zones (`/etc/localtime` -> `/usr/share/zoneinfo`), `alternatives` (`/etc/alternatives` -> `/usr/...`, e.g. `java`), locales (`/usr/lib/locale`), `ld.so.cache`, `passwd`/`group`, `nsswitch.conf`, `hosts` | `/etc`, `/usr` |
+| Any | DNS: `/etc/resolv.conf`, also when it links into `/run` | `/etc` plus the `/run` directory it links into |
+
+Not covered, mount them yourself if a program needs them:
+
+- Software outside the system directories (`/usr/local` is inside `/usr`, so it is
+  covered): `/opt` (many JDKs, vendor packages), `/srv`, `/home/<user>/.local`, `/snap`
+  (snap packages need snapd and do not run in a jail) and `/nix` (NixOS: programs live in
+  `/nix/store`; mount it).
+- `/var` (`/var/lib/...`, `/var/cache`, `/var/log`), `/run` (other than the resolver
+  directory) and `/sys`. Programs that read their CPU or memory limits from `/sys/fs/cgroup`
+  (JVM, .NET, Go's `GOMAXPROCS` tuners) fall back to the host's CPU count; set the limits
+  yourself (e.g. `-XX:ActiveProcessorCount`, `-Xmx`).
+- Users from LDAP/AD (SSSD, winbind) or `systemd-homed`: their lookups go through sockets
+  under `/var/lib/sss` or `/run`, so `getpwuid` finds nothing. The service still runs as
+  the configured uid; only programs that look up their own user name fail. Local users in
+  `/etc/passwd` work.
+- `/var/tmp` (use `/tmp`), `/dev/tty` and `/dev/pts` (no terminal), GPUs and other devices.
 
 Jails need Linux 5.8 or later (`openat2`, `setns` on a pidfd); on an older kernel a jailed start fails with that message.
 
@@ -677,7 +709,6 @@ What does my program need mounted? Start from nothing and add what it reads. Tes
 | Static binary (Rust `*-musl`, Go `CGO_ENABLED=0`) serving HTTP or files | none | Listening and accepting work without any file; the host reaches it on its port (shared network). Add a read-only mount for content it serves. |
 | Static binary calling out by IP address | none | The network works without files. |
 | Static binary calling out by **name** | `/etc/resolv.conf`, `/etc/hosts` | Without them names do not resolve, not even `localhost`. |
-| Anything resolving names with `$essential` on a **systemd-resolved** host (Ubuntu) | also `/run/systemd/resolve` | There `/etc/resolv.conf` is a symlink to `/run/systemd/resolve/stub-resolv.conf`, and `$essential` mounts `/etc` but not `/run`, so the link dangles and names do not resolve. Mounting `/etc/resolv.conf` on its own (without `$essential`) follows the link and needs nothing more. |
 | Any program making **HTTPS** calls with the system CA store | the CA store: `/etc/pki` (RHEL/EL), `/etc/ssl/certs` (Debian) | Without it, certificate verification fails. On EL, `/etc/pki/tls/certs/ca-bundle.crt` is a symlink into `/etc/pki/ca-trust`, so mounting only `/etc/pki/tls/certs` leaves it dangling: mount `/etc/pki`. Programs that bundle their roots (e.g. rustls with `webpki-roots`) need nothing. |
 | Program that shows local time | `/etc/localtime` | Otherwise UTC, silently. |
 | Dynamically linked program, shell script, Java, Python | `$essential` | The loader (`/lib64/ld-linux-*`), shared libraries, `/bin/sh`. Without it exec fails with "No such file or directory", although the file is there. |

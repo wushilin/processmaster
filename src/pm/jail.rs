@@ -8,7 +8,7 @@
 //! What the jail sees:
 //! - the working directory, as `/` (writable as far as file permissions allow);
 //! - `jail_mounts`: host paths, read-only unless `writable: true`; the built-in alias
-//!   `$essential` is `/usr /bin /sbin /lib /lib64 /etc`, read-only;
+//!   `$essential` is `/usr /bin /sbin /lib /lib64 /lib32 /libx32 /etc`, read-only;
 //! - `/proc` of its own PID namespace, a minimal read-only `/dev`, and `/tmp`, which is
 //!   `<working_directory>/tmp`, emptied before every start.
 //!
@@ -36,7 +36,8 @@ use crate::pm::safefs;
 
 /// The built-in `$essential` alias: what ordinary dynamically linked programs, shells
 /// and interpreters expect. Paths missing on the host are skipped.
-pub const ESSENTIAL: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"];
+/// (`/lib32`, `/libx32`: 32-bit and x32 libraries on Debian/Ubuntu multilib hosts.)
+pub const ESSENTIAL: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/etc"];
 
 /// Targets the jail manages itself; `jail_mounts` may not use them.
 const RESERVED: &[&str] = &["/proc", "/dev", "/tmp"];
@@ -342,7 +343,8 @@ pub(crate) fn prepare(workdir: &Path, spec: &JailSpec, owner: (u32, u32)) -> any
     // (target, source) of the mounts planned so far, to place nested ones.
     let mut planned: Vec<(&Path, &Path)> = vec![];
 
-    for m in &spec.mounts {
+    let resolver = resolver_mount(spec);
+    for m in spec.mounts.iter().chain(resolver.iter()) {
         let rel = m.target.strip_prefix("/").expect("validated absolute");
         let src_l = match std::fs::symlink_metadata(&m.source) {
             Ok(md) => md,
@@ -841,6 +843,28 @@ pub(crate) fn enter_plan(cgroup_dir: &Path) -> anyhow::Result<EnterPlan> {
 }
 
 /// `NSpid:` of /proc/<pid>/status (outermost first).
+/// With `$essential`'s `/etc`, the directory under `/run` that the host's
+/// `/etc/resolv.conf` links into (systemd-resolved: `/run/systemd/resolve`;
+/// NetworkManager, resolvconf, netconfig: their own), read-only. Without it the link
+/// dangles in the jail and no name resolves. Decided at every start, like the link.
+fn resolver_mount(spec: &JailSpec) -> Option<JailMount> {
+    let link = Path::new("/etc/resolv.conf");
+    if !std::fs::symlink_metadata(link).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    resolver_mount_for(spec, std::fs::canonicalize(link).ok()?.parent()?.to_path_buf())
+}
+
+fn resolver_mount_for(spec: &JailSpec, dir: PathBuf) -> Option<JailMount> {
+    if !spec.mounts.iter().any(|m| m.builtin && m.target == Path::new("/etc")) {
+        return None;
+    }
+    let under_run = dir.starts_with("/run") && dir != Path::new("/run");
+    // Already covered by a mount of its own (or of an ancestor).
+    let covered = spec.mounts.iter().any(|m| dir.starts_with(&m.target));
+    (under_run && !covered).then(|| JailMount { source: dir.clone(), target: dir, writable: false, builtin: true })
+}
+
 /// Root in the daemon's own user namespace. The jail's init is; a look-alike the
 /// service builds itself (a user + PID namespace, after the config turned the jail on
 /// while the old, un-jailed service still runs) is not.
@@ -1314,6 +1338,13 @@ impl ChildPlan {
                     }
                 }
             }
+            // A private /dev/shm (POSIX shared memory, semaphores: Python
+            // multiprocessing, PostgreSQL, browsers). Its pages count against the
+            // service's cgroup memory. Reached through `dir`, the verified tmpfs that
+            // only this mount namespace can see.
+            if res.is_ok() {
+                res = Self::mount_shm(dir);
+            }
             libc::umask(old_mask);
             libc::close(dir);
             let r = res.and_then(|_| remount(d, libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NOEXEC));
@@ -1324,6 +1355,26 @@ impl ChildPlan {
 }
 
 impl ChildPlan {
+    unsafe fn mount_shm(dev: libc::c_int) -> io::Result<()> {
+        unsafe {
+            chk(libc::mkdirat(dev, c"shm".as_ptr(), 0o1777))?;
+            let shm = libc::openat(dev, c"shm".as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            if shm < 0 {
+                return Err(err());
+            }
+            let p = FdPath::new(shm);
+            let r = chk(libc::mount(
+                c"tmpfs".as_ptr(),
+                p.ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                c"mode=1777".as_ptr().cast(),
+            ));
+            libc::close(shm);
+            r
+        }
+    }
+
     unsafe fn is_fresh_tmpfs(&self, dir: libc::c_int) -> bool {
         const TMPFS_MAGIC: i64 = 0x0102_1994;
         unsafe {
@@ -1431,11 +1482,25 @@ mod tests {
     }
 
     #[test]
+    fn essential_follows_resolv_conf_into_run() {
+        let spec = |y: &str| lower("a", true, Some(yaml(y)), Some("nobody")).unwrap().unwrap();
+        let ess = spec("$essential");
+        let m = resolver_mount_for(&ess, "/run/systemd/resolve".into()).unwrap();
+        assert_eq!((m.source.as_path(), m.target.as_path()), (Path::new("/run/systemd/resolve"), Path::new("/run/systemd/resolve")));
+        assert!(!m.writable && m.builtin);
+        // Not outside /run, not /run itself, not without $essential's /etc, not twice.
+        assert!(resolver_mount_for(&ess, "/var/lib/x".into()).is_none());
+        assert!(resolver_mount_for(&ess, "/run".into()).is_none());
+        assert!(resolver_mount_for(&spec("/etc/hosts"), "/run/systemd/resolve".into()).is_none());
+        assert!(resolver_mount_for(&spec("[$essential, /run/systemd]"), "/run/systemd/resolve".into()).is_none());
+    }
+
+    #[test]
     fn essential_alias_expands_read_only() {
         let s = lower("a", true, Some(yaml("$essential")), Some("nobody")).unwrap().unwrap();
         let mut t = targets(&s);
         t.sort();
-        assert_eq!(t, ["/bin", "/etc", "/lib", "/lib64", "/sbin", "/usr"]);
+        assert_eq!(t, ["/bin", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/sbin", "/usr"]);
         assert!(s.mounts.iter().all(|m| !m.writable && m.builtin));
     }
 

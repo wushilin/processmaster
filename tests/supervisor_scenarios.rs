@@ -739,7 +739,7 @@ fn jail_without_mounts_sees_only_its_working_directory() {
     assert!(out.contains(&format!("id uid={uid} gid=")), "{out}");
     assert!(out.contains(" pid=2"), "{out}");
     assert_eq!(without_logs(result(&out, "ls /")), "dev jail_probe proc tmp", "{out}");
-    assert_eq!(result(&out, "ls /dev"), "fd full null random stderr stdin stdout urandom zero");
+    assert_eq!(result(&out, "ls /dev"), "fd full null random shm stderr stdin stdout urandom zero");
     let pids: Vec<&str> = result(&out, "ls /proc").split(' ').filter(|e| e.parse::<u32>().is_ok()).collect();
     assert_eq!(pids, ["1", "2"], "only the jail's own processes are visible:\n{out}");
 
@@ -1047,15 +1047,9 @@ fn jail_https_client_needs_the_ca_bundle() {
         eprintln!("SKIP: the host cannot reach www.google.com:80");
         return;
     }
-    // On systemd-resolved hosts /etc/resolv.conf is a symlink into /run, which
-    // $essential does not mount: mount the directory it points into as well.
-    let resolv_dir = std::fs::canonicalize("/etc/resolv.conf")
-        .ok()
-        .filter(|p| !p.starts_with("/etc"))
-        .and_then(|p| p.parent().map(|d| format!("    - {}\n", d.display())))
-        .unwrap_or_default();
+    // On systemd-resolved hosts (the Ubuntu CI runner) this also checks that
+    // $essential mounts the /run directory /etc/resolv.conf links into.
     let curl = |mounts: &str| {
-        let mounts = format!("{mounts}{resolv_dir}");
         let mut svc = Service::new("unused").policy("never").setup(|dir| {
             install_probe(dir);
             std::fs::create_dir_all(dir.join("empty")).unwrap();
@@ -1162,6 +1156,26 @@ fn jail_has_its_own_ipc_and_uts_namespaces() {
     assert_ne!(result(&out, "readlink /proc/self/ns/ipc"), host("ipc"), "{out}");
     assert_ne!(result(&out, "readlink /proc/self/ns/uts"), host("uts"), "{out}");
     assert_eq!(result(&out, "readlink /proc/self/ns/net"), host("net"), "{out}");
+}
+
+/// The jail has a private, writable /dev/shm (POSIX shared memory) while the rest of
+/// /dev stays read-only, and nothing written there reaches the host's /dev/shm.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_has_a_private_dev_shm() {
+    let name = format!("pm-jail-shm-{}", std::process::id());
+    let shm = format!("write:/dev/shm/{name}");
+    let ops = [shm.as_str(), "write:/dev/x", "mode:/dev/shm", "mountopts:/dev/shm", "echo:END"];
+    let h = Harness::start(Service::jailed_probe(&ops, "").setup(install_probe));
+    let out = h.probe_output();
+    assert_eq!(result(&out, &format!("write /dev/shm/{name}")), "ok", "{out}");
+    assert_eq!(result(&out, "write /dev/x"), "EROFS", "{out}");
+    assert_eq!(result(&out, "mode /dev/shm"), "1777 uid=0", "{out}");
+    let opts = result(&out, "mountopts /dev/shm");
+    for o in ["rw", "nosuid", "nodev", "noexec"] {
+        assert!(opts.split(',').any(|x| x == o), "{o} missing: {out}");
+    }
+    assert!(!Path::new("/dev/shm").join(&name).exists(), "leaked to the host's /dev/shm");
 }
 
 /// The jail's /tmp belongs to the service user, mode 0700, and a setgid working
