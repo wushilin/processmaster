@@ -102,19 +102,12 @@ pub fn lower(
     application: &str,
     jail: bool,
     mounts: Option<JailMountsYaml>,
-    user: Option<&str>,
 ) -> anyhow::Result<Option<JailSpec>> {
     let ctx = |msg: String| anyhow::anyhow!("service {application}: {msg}");
     if !jail {
         anyhow::ensure!(mounts.is_none(), ctx("process.jail_mounts requires process.jail: true".into()));
         return Ok(None);
     }
-    match user.map(str::trim).filter(|u| !u.is_empty()) {
-        None => return Err(ctx("process.jail requires process.user (a non-root user)".into())),
-        Some("root") | Some("0") => return Err(ctx("process.jail cannot run as root; set a non-root process.user".into())),
-        Some(_) => {}
-    }
-
     let entries = match mounts {
         None => vec![],
         Some(JailMountsYaml::One(e)) => vec![e],
@@ -1484,24 +1477,20 @@ mod tests {
     }
 
     #[test]
-    fn jail_requires_a_non_root_user() {
-        for u in [None, Some(""), Some("root"), Some("0"), Some(" root ")] {
-            let e = lower("a", true, None, u).unwrap_err();
-            assert!(format!("{e:#}").contains("process.user") || format!("{e:#}").contains("root"), "{u:?}: {e:#}");
-        }
-        assert_eq!(lower("a", true, None, Some("nobody")).unwrap(), Some(JailSpec::default()));
+    fn jail_without_mounts_is_an_empty_spec() {
+        assert_eq!(lower("a", true, None).unwrap(), Some(JailSpec::default()));
     }
 
     #[test]
     fn jail_mounts_without_jail_is_rejected() {
-        let e = lower("a", false, Some(yaml("$essential")), Some("nobody")).unwrap_err();
+        let e = lower("a", false, Some(yaml("$essential"))).unwrap_err();
         assert!(format!("{e:#}").contains("requires process.jail"), "{e:#}");
-        assert_eq!(lower("a", false, None, None).unwrap(), None);
+        assert_eq!(lower("a", false, None).unwrap(), None);
     }
 
     #[test]
     fn essential_follows_resolv_conf_into_run() {
-        let spec = |y: &str| lower("a", true, Some(yaml(y)), Some("nobody")).unwrap().unwrap();
+        let spec = |y: &str| lower("a", true, Some(yaml(y))).unwrap().unwrap();
         let ess = spec("$essential");
         let m = resolver_mount_for(&ess, "/run/systemd/resolve".into()).unwrap();
         assert_eq!((m.source.as_path(), m.target.as_path()), (Path::new("/run/systemd/resolve"), Path::new("/run/systemd/resolve")));
@@ -1515,7 +1504,7 @@ mod tests {
 
     #[test]
     fn essential_alias_expands_read_only() {
-        let s = lower("a", true, Some(yaml("$essential")), Some("nobody")).unwrap().unwrap();
+        let s = lower("a", true, Some(yaml("$essential"))).unwrap().unwrap();
         let mut t = targets(&s);
         t.sort();
         assert_eq!(t, ["/bin", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/sbin", "/usr"]);
@@ -1524,7 +1513,7 @@ mod tests {
 
     #[test]
     fn unknown_alias_is_rejected() {
-        let e = lower("a", true, Some(yaml("[$esential]")), Some("nobody")).unwrap_err();
+        let e = lower("a", true, Some(yaml("[$esential]"))).unwrap_err();
         assert!(format!("{e:#}").contains("unknown alias"), "{e:#}");
     }
 
@@ -1534,7 +1523,6 @@ mod tests {
             "a",
             true,
             Some(yaml("[/usr/share, {source: /var/tmp, target: /mydata, writable: true}]")),
-            Some("nobody"),
         )
         .unwrap()
         .unwrap();
@@ -1561,7 +1549,6 @@ mod tests {
             "a",
             true,
             Some(yaml("[/etc/hosts, $essential, {source: /usr, writable: true}]")),
-            Some("nobody"),
         )
         .unwrap()
         .unwrap();
@@ -1583,7 +1570,7 @@ mod tests {
             ("[/definitely/not/here]", "does not exist"),
             ("[/usr, /usr]", "listed twice"),
         ] {
-            let e = match lower("a", true, Some(yaml(y)), Some("nobody")) {
+            let e = match lower("a", true, Some(yaml(y))) {
                 Ok(v) => panic!("{y}: accepted: {v:?}"),
                 Err(e) => e,
             };
@@ -1593,7 +1580,7 @@ mod tests {
 
     #[test]
     fn map_entries_reject_unknown_keys() {
-        let e = lower("a", true, Some(yaml("[{source: /usr, writeable: true}]")), Some("nobody")).unwrap_err();
+        let e = lower("a", true, Some(yaml("[{source: /usr, writeable: true}]"))).unwrap_err();
         assert!(format!("{e:#}").contains("writeable"), "{e:#}");
     }
 
@@ -1739,7 +1726,7 @@ mod tests {
     #[test]
     fn system_paths_cannot_be_mount_sources() {
         for src in ["/", "/proc", "/proc/self", "/sys", "/sys/fs/cgroup", "/dev", "/dev/shm", "/run", "/var/run"] {
-            let e = lower("a", true, Some(yaml(&format!("[{{source: {src}, target: /x}}]"))), Some("nobody")).unwrap_err();
+            let e = lower("a", true, Some(yaml(&format!("[{{source: {src}, target: /x}}]")))).unwrap_err();
             assert!(format!("{e:#}").contains("not allowed"), "{src}: {e:#}");
         }
     }

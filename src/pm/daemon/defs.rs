@@ -328,7 +328,7 @@ pub(super) fn build_auto_service_def(
         .and_then(|m| m.modified().ok())
         .and_then(|mt| mt.duration_since(std::time::UNIX_EPOCH).ok())
         .and_then(|d| i64::try_from(d.as_millis()).ok());
-    Ok(AppDefinition {
+    let def = AppDefinition {
         application: app.to_string(),
         working_directory: workdir.to_path_buf(),
         log_stdout: None,
@@ -374,7 +374,9 @@ pub(super) fn build_auto_service_def(
         limits: Default::default(),
         source_file: Some(source_file),
         source_mtime_ms,
-    })
+    };
+    crate::pm::app_rules::validate(&def)?;
+    Ok(def)
 }
 
 pub(super) fn merge_auto_services_best_effort(

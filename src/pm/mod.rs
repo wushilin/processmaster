@@ -1,4 +1,5 @@
 pub mod app;
+pub mod app_rules;
 pub mod asyncutil;
 pub mod build_info;
 pub mod cli;
