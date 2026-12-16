@@ -309,6 +309,7 @@ fn cstr(b: &[u8]) -> anyhow::Result<CString> {
 pub(crate) fn prepare(workdir: &Path, spec: &JailSpec, owner: (u32, u32)) -> anyhow::Result<(ChildPlan, Vec<String>)> {
     // Before anything runs as `owner` (the old-tmp cleaner).
     anyhow::ensure!(owner.0 != 0 && owner.1 != 0, "jail: the service must run as a non-root user and group");
+    kernel_supported()?;
     let wd = safefs::open_dir_safely(workdir, false)
         .with_context(|| format!("jail: open working directory {}", workdir.display()))?;
     let wd_st = safefs::fstat(&wd)?;
@@ -811,9 +812,10 @@ pub(crate) fn enter_plan(cgroup_dir: &Path) -> anyhow::Result<EnterPlan> {
         .map(|v| v.len())
         .context("jail: read own NSpid")?;
     let pids = crate::pm::cgroup::list_pids(cgroup_dir)?;
+    let is_init = |p: u32| ns_pids(p).is_some_and(|v| v.len() == my_level + 1 && v.last() == Some(&1)) && runs_as_host_root(p);
     let init = pids
         .into_iter()
-        .find(|&p| ns_pids(p).is_some_and(|v| v.len() == my_level + 1 && v.last() == Some(&1)))
+        .find(|&p| is_init(p))
         .ok_or_else(|| anyhow::anyhow!("jail: the service's jail is not running"))?;
     let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, init as libc::pid_t, 0) };
     if raw < 0 {
@@ -828,7 +830,7 @@ pub(crate) fn enter_plan(cgroup_dir: &Path) -> anyhow::Result<EnterPlan> {
     anyhow::ensure!(jail_root != host_root, "jail: the service's jail is still being set up");
     // Same process still? The pidfd pins it from here on; re-check everything the
     // selection checked, so a PID reused in between (by another jail's init) is caught.
-    let still = ns_pids(init).is_some_and(|v| v.len() == my_level + 1 && v.last() == Some(&1))
+    let still = is_init(init)
         && crate::pm::cgroup::list_pids(cgroup_dir)?.contains(&init);
     anyhow::ensure!(still, "jail: the service's jail exited");
     // And still alive now that the root is open (a pidfd signal 0 fails once it exited).
@@ -839,6 +841,35 @@ pub(crate) fn enter_plan(cgroup_dir: &Path) -> anyhow::Result<EnterPlan> {
 }
 
 /// `NSpid:` of /proc/<pid>/status (outermost first).
+/// Root in the daemon's own user namespace. The jail's init is; a look-alike the
+/// service builds itself (a user + PID namespace, after the config turned the jail on
+/// while the old, un-jailed service still runs) is not.
+fn runs_as_host_root(pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let same_userns = match (std::fs::metadata(format!("/proc/{pid}/ns/user")), std::fs::metadata("/proc/self/ns/user")) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    };
+    let root = std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|s| {
+        s.lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .is_some_and(|ids| ids.split_whitespace().all(|x| x == "0"))
+    });
+    same_userns && root
+}
+
+/// The jail needs openat2 (5.6) and setns on a pidfd (5.8).
+fn kernel_supported() -> anyhow::Result<()> {
+    let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: valid out pointer.
+    anyhow::ensure!(unsafe { libc::uname(&mut u) } == 0, "jail: uname failed");
+    let release = unsafe { std::ffi::CStr::from_ptr(u.release.as_ptr()) }.to_string_lossy().into_owned();
+    let mut parts = release.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse::<u32>().ok());
+    let version = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    anyhow::ensure!(version >= (5, 8), "jail: needs Linux 5.8 or later (this kernel is {release})");
+    Ok(())
+}
+
 fn ns_pids(pid: u32) -> Option<Vec<u32>> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let line = s.lines().find_map(|l| l.strip_prefix("NSpid:"))?;
@@ -1007,6 +1038,8 @@ fn exit_code(status: libc::c_int) -> libc::c_int {
 unsafe fn outer_wait(child: libc::pid_t, keep: Option<libc::c_int>) -> ! {
     unsafe {
         set_name(b"pm-jail\0");
+        // waitpid needs SIGCHLD not ignored (a daemon started with it ignored).
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
         match keep {
             // The working-directory lock lives as long as this process.
             Some(k) if k >= 3 => {
@@ -1196,9 +1229,10 @@ impl ChildPlan {
                 return Err(e);
             }
             let t = libc::openat(dir, c"tmp".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-            libc::close(dir);
             if t < 0 {
-                return Err(err());
+                let e = err();
+                libc::close(dir);
+                return Err(e);
             }
             let mut st: libc::stat = std::mem::zeroed();
             // Empty, too: a root-owned 0700 directory swapped in by rename must not be
@@ -1209,14 +1243,18 @@ impl ChildPlan {
                 && st.st_mode & 0o5777 == 0o700
                 && st.st_dev == self.workdir_id.dev
                 && dir_is_empty(t);
-            let r = if ours {
-                mark_tmp(t)
-                    .and_then(|_| chk(libc::fchmod(t, 0o700)))
-                    .and_then(|_| chk(libc::fchown(t, self.owner.0, self.owner.1)))
-            } else {
+            let r = if !ours {
                 Err(swapped())
+            } else if let Err(e) = mark_tmp(t) {
+                // Not marked, the next start would keep it as tmp.pm-kept-N forever:
+                // remove the (still empty) directory now.
+                libc::unlinkat(dir, c"tmp".as_ptr(), libc::AT_REMOVEDIR);
+                Err(e)
+            } else {
+                chk(libc::fchmod(t, 0o700)).and_then(|_| chk(libc::fchown(t, self.owner.0, self.owner.1)))
             };
             libc::close(t);
+            libc::close(dir);
             r
         }
     }

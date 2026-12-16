@@ -547,6 +547,8 @@ What the service sees:
   user inside is the same user outside). A data directory therefore needs to be writable
   by the service user on the host (e.g. `chown`, or `provisioning:`).
 
+Jails need Linux 5.8 or later (`openat2`, `setns` on a pidfd); on an older kernel a jailed start fails with that message.
+
 Rules, checked when the definition loads (`pmctl update`):
 
 - `user` is required and must not be `root`/`0`; `jail_mounts` requires `jail: true`.
