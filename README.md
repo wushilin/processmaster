@@ -17,10 +17,12 @@ It runs on ubuntu 22, ubuntu 24, redhat 8 and any cgroup v2 supported platform.
 - It allows you spawn your process in any way. You can spawn 20 background process, and main process exists, it can still track what processes under it
 - The stop is deterministic. When you stop a service on the web UI, it is **DEFINITELY** not running!
 - Supports cronjob  as well!
-- Supports one time setup required as root. like allowing your CADDY to bind on port 443
+- Supports one time setup required as root (provisioning), e.g. preparing directories and permissions
 - Auto restart failed daemons. Subject to a tolerance (Max of X failure in Y minutes, if exceeded, service marked as failed and won't restart again but you can set X to a huge number to keep restarting, if you like)
 - Supports background task. Foreground background, forking, do whatever you want! thanks to cgroup API, we know how to stop it, we know what is running under your service!
 - Runs container images too (podman), with the same cgroup limits, deterministic stop, logging, restart and cron as any other service
+- **Jailed services (chroot-like, but stronger)**: `jail: true` runs a service with its working directory as `/`, in its own mount, PID, IPC, UTS and cgroup namespaces. It sees only what you mount in (read-only by default), its own processes and cgroup limits, a minimal `/dev` (with a private `/dev/shm`) and a private `/tmp` wiped on every start, and runs as a non-root user with `no_new_privs`. No image, no container runtime: ideal for web servers and other network-facing services. See [Jails](#jails-processjail) and [what ~100 popular services need in a jail](docs/jail-compatibility.md)
+- **Ports below 1024 without root**: `net_bind_service: true` gives a non-root service exactly `CAP_NET_BIND_SERVICE` and nothing else, jailed or not. No `setcap` on the binary needed. See [Ports below 1024](#ports-below-1024-processnet_bind_service)
 - Modern, well maintained
 
 
@@ -363,6 +365,12 @@ process:
   #   - name: FOO
   #     value: bar
 
+  # Optional per-process limits (any non-container service, jailed or not).
+  # See "File and memory-lock limits" below.
+  # limits:
+  #   open_files: 65536          # RLIMIT_NOFILE
+  #   locked_memory: 64MiB       # RLIMIT_MEMLOCK, or "unlimited"
+
 logs:
   # Where processmaster writes captured stdout/stderr.
   # Absolute paths are allowed; relative paths are resolved under process.working_directory.
@@ -476,6 +484,338 @@ Environment values support indirections for secrets/config blobs:
 - `@file://...`
 - `@base64://...`
 - `@hex://...`
+
+### File and memory-lock limits (`process.limits`)
+
+```yaml
+process:
+  limits:
+    open_files: 65536          # RLIMIT_NOFILE: open files and sockets
+    locked_memory: unlimited   # RLIMIT_MEMLOCK: a size (64MiB) or unlimited
+```
+
+Both soft and hard limits are set to the value, in every process of the service
+(`start_command`, `stop_command`, scheduled runs), before the switch to `user`: so they can
+exceed processmaster's own limits, which a service could not do itself (raising a hard
+limit needs `CAP_SYS_RESOURCE`). Without `limits`, a service inherits processmaster's (under
+systemd, the unit's `LimitNOFILE`, soft 1024 by default) and can raise its soft limit up to
+that hard limit. `open_files` cannot exceed the kernel's `fs.nr_open` (the start fails).
+Locked memory counts against `max_memory`. Typical users: nginx `worker_rlimit_nofile`,
+HAProxy, Elasticsearch, Kafka and databases (`open_files`); Vault, Elasticsearch
+`bootstrap.memory_lock`, memcached `-k` (`locked_memory`, no capability needed). Not for
+container services (use podman's own options there).
+
+### Ports below 1024 (`process.net_bind_service`)
+
+```yaml
+process:
+  user: www                  # required, and not root
+  net_bind_service: true     # may bind ports below 1024
+```
+
+The service starts with `CAP_NET_BIND_SERVICE` and no other capability. The launcher keeps
+it through the switch to `user` and passes it on as an *ambient* capability, so it applies
+to whatever binary `start_command` runs, and works in a jail. This differs from
+`add_net_bind_capability` (provisioning, below), which sets the capability on one binary
+file:
+
+| | `add_net_bind_capability` (file) | `net_bind_service` (ambient) |
+|---|---|---|
+| Attached to | one binary (lost when the file is replaced, e.g. on upgrade) | the service |
+| Who gets it | whoever runs that binary | the service and every program it runs (a wrapper script, workers, a shell) |
+| In a jail | **does not work** (`no_new_privs`, `nosuid` mounts) | works |
+
+Either way it is the same capability with the same reach: the network is the host's, so the
+service may bind **any** free port below 1024, not only its own. A program that drops
+capabilities after binding (many servers do) gives it up; processmaster cannot make it.
+`stop_command` does not get it. processmaster must itself hold the capability (it does as
+root, unless its systemd unit narrows `CapabilityBoundingSet`); otherwise the start is
+refused with a message saying so.
+
+## Jails (`process.jail`)
+
+A jailed service sees its **working directory as `/`** and nothing of the host except what
+you mount in. It is a lightweight alternative to a container: no image, no runtime, the
+same supervision as any service.
+
+Think of it as a `chroot` done properly. A plain chroot only changes the root directory: the
+process still sees every other process, can talk to them, and a root process can break out.
+A processmaster jail adds:
+
+- **Its own mount namespace with `pivot_root`**: the host filesystem is gone, not just
+  hidden; only the `jail_mounts` you list are there, read-only unless you say otherwise,
+  and always `nosuid`/`nodev`.
+- **Its own PID, IPC, UTS and cgroup namespaces**: the service sees only its own processes
+  (in its own `/proc`), cannot signal or ptrace anything on the host, and gets its own
+  copy of the hostname and its own System V IPC. Its own cgroup is visible read-only at
+  `/sys/fs/cgroup`, so runtimes that size themselves from cgroup limits (JVM, .NET,
+  Go's `GOMAXPROCS`) see `max_memory`/`max_cpu` instead of the whole host.
+- **Never root**: a non-root `user` is required, all capabilities are dropped and
+  `no_new_privs` is set, so setuid binaries and file capabilities do nothing. The only
+  exception you can opt into is binding ports below 1024 (`net_bind_service: true`).
+- **A private `/tmp`** wiped before every start, a minimal read-only `/dev`, and a
+  private `/dev/shm`.
+- **The same supervision as every service**: cgroup limits, `process.limits`
+  ([file and memory-lock limits](#file-and-memory-lock-limits-processlimits), which a
+  jailed service could not raise itself), deterministic stop (the whole
+  jail is killed), logs, restarts, cron and `stop_command` (which runs inside the jail).
+
+The network is **shared with the host** on purpose: a jailed web server listens on the
+host's addresses directly, with no port forwarding or NAT. A typical setup for a web server:
+
+```yaml
+application: caddy
+process:
+  working_directory: /srv/caddy         # Caddyfile, site files, data; becomes "/"
+  user: caddy
+  start_command: ["/usr/bin/caddy", "run", "--config", "/Caddyfile"]
+  jail: true
+  net_bind_service: true                # listen on 80 and 443 as user caddy
+  jail_mounts:
+    - $essential                        # /usr /bin /lib ... /etc, read-only
+```
+
+How nginx, Apache, Tomcat, PostgreSQL, Redis, Kafka, BIND, Grafana and about 90 other
+popular services fare in a jail, and what to change for each:
+[docs/jail-compatibility.md](docs/jail-compatibility.md).
+
+If the web server is compromised, the attacker is a non-root user who sees `/srv/caddy`,
+read-only system files, and nothing else: no other services' files, no host `/home`,
+`/root` or `/var`, and no other processes.
+
+```yaml
+application: myapp
+process:
+  working_directory: /opt/myapp         # becomes "/" inside the jail
+  user: appuser                         # required, and not root
+  start_command: ["./bin/myapp"]        # paths as seen inside the jail
+  jail: true
+  jail_mounts:                          # optional; omit for nothing extra
+    - $essential                        # /usr /bin /sbin /lib* /etc, read-only
+    - /opt/jdk                          # host /opt/jdk -> /opt/jdk, read-only
+    - { source: /xfsdata/data, target: /mydata, writable: true }
+```
+
+What the service sees:
+
+| Path | What it is |
+|---|---|
+| `/` | The working directory, writable as far as file permissions allow |
+| `jail_mounts` entries | Host paths, **read-only** unless `writable: true` |
+| `/proc` | Its own: the service is in its own PID namespace and sees only its own processes |
+| `/dev` | `null`, `zero`, `full`, `random`, `urandom` and the `fd`/`stdin`/`stdout`/`stderr` links, read-only |
+| `/dev/shm` | Its own empty tmpfs (mode 1777, `nosuid,nodev,noexec`) for POSIX shared memory and semaphores; what is stored there counts against the service's memory (`max_memory`) |
+| `/tmp` | `<working_directory>/tmp`, **emptied before every start** (a `tmp/` that was there before the first jailed start is kept aside as `tmp.pm-kept-<number>`, never deleted) |
+| `/sys/fs/cgroup` | The service's own cgroup (its limits, usage and statistics), read-only. Nothing above it, and nothing else of `/sys` |
+| Anything else (`/home`, `/root`, `/var`, `/run`, the rest of `/sys`, other services) | Not there |
+
+`HOME` is `/` in a jail (the user's home directory is not there), so programs that keep
+state under `~` (certificates, caches, keys) write it into the working directory. Set
+`HOME` in `environment:` to change it.
+
+`jail_mounts` entries:
+
+- `$essential`: the built-in set `/usr /bin /sbin /lib /lib64 /lib32 /libx32 /etc`,
+  read-only. Enough for dynamically linked programs, shells and interpreters. Paths the
+  host does not have are skipped; where `/lib` etc. are symlinks on the host
+  (`/lib -> usr/lib`), the symlink is recreated. A built-in never covers something the
+  working directory already has: if your app has its own non-empty `etc/` or `bin/`, that
+  one wins and the built-in is skipped (logged). When the host's `/etc/resolv.conf` is a
+  symlink into `/run` (systemd-resolved, NetworkManager, resolvconf, netconfig),
+  `$essential` also mounts that directory read-only (e.g. `/run/systemd/resolve`), checked
+  at every start, so DNS works.
+- `/path`: host `/path` at the same path, read-only. A file or a directory.
+- `{source, target, writable}`: mount `source` at `target`. `writable: true` only lifts
+  the read-only mount; normal file permissions still decide (no uid mapping: the service
+  user inside is the same user outside). A data directory therefore needs to be writable
+  by the service user on the host (e.g. `chown`, or `provisioning:`).
+
+What `$essential` covers, by distribution and architecture:
+
+| | Loader and libraries | Covered by |
+|---|---|---|
+| RHEL, Rocky, Alma, Fedora, CentOS Stream, Amazon Linux | `/lib64/ld-linux-x86-64.so.2` (x86_64), `/lib/ld-linux-aarch64.so.1` (aarch64), libraries in `/usr/lib64`; `/lib`, `/lib64`, `/bin`, `/sbin` are symlinks into `/usr` | symlinks recreated, `/usr` |
+| Debian, Ubuntu (merged `/usr` or not) | `/lib64/ld-linux-x86-64.so.2` (amd64), `/lib/ld-linux.so.2` (i386), `/lib/ld-linux-aarch64.so.1` (arm64), `/lib/ld-linux-armhf.so.3` (armhf); libraries in `/lib/<triplet>` and `/usr/lib/<triplet>`; 32-bit and x32 multilib in `/lib32`, `/libx32` | `/lib`, `/lib64`, `/lib32`, `/libx32`, `/usr` |
+| Arch, openSUSE | under `/usr` (older openSUSE: real `/lib`, `/lib64`), top-level symlinks | symlinks recreated, `/usr` |
+| Alpine (musl) | `/lib/ld-musl-<arch>.so.1` | `/lib`, `/usr` |
+| Any | CA certificates (`/etc/pki`, `/etc/ssl`, `/etc/ca-certificates`, `/usr/share/ca-certificates`, `/usr/local/share/ca-certificates`), time zones (`/etc/localtime` -> `/usr/share/zoneinfo`), `alternatives` (`/etc/alternatives` -> `/usr/...`, e.g. `java`), locales (`/usr/lib/locale`), `ld.so.cache`, `passwd`/`group`, `nsswitch.conf`, `hosts` | `/etc`, `/usr` |
+| Any | DNS: `/etc/resolv.conf`, also when it links into `/run` | `/etc` plus the `/run` directory it links into |
+
+Not covered, mount them yourself if a program needs them:
+
+- Software outside the system directories (`/usr/local` is inside `/usr`, so it is
+  covered): `/opt` (many JDKs, vendor packages), `/srv`, `/home/<user>/.local`, `/snap`
+  (snap packages need snapd and do not run in a jail) and `/nix` (NixOS: programs live in
+  `/nix/store`; mount it).
+- `/var` (`/var/lib/...`, `/var/cache`, `/var/log`), `/run` (other than the resolver
+  directory) and `/sys` other than `/sys/fs/cgroup` (no hardware, NUMA, block-device or
+  transparent-hugepage information). Runtimes that do not read cgroup limits (Python's
+  `os.cpu_count()`, some database cache defaults) still see the host's CPUs and RAM: set
+  their sizes yourself.
+- Users from LDAP/AD (SSSD, winbind) or `systemd-homed`: their lookups go through sockets
+  under `/var/lib/sss` or `/run`, so `getpwuid` finds nothing. The service still runs as
+  the configured uid; only programs that look up their own user name fail. Local users in
+  `/etc/passwd` work.
+- `/var/tmp` (use `/tmp`), `/dev/tty` and `/dev/pts` (no terminal), GPUs and other devices.
+
+Jails need Linux 5.8 or later (`openat2`, `setns` on a pidfd); on an older kernel a jailed start fails with that message.
+
+Rules, checked when the definition loads (`pmctl update`):
+
+- `user` is required and must not be `root`/`0`; `jail_mounts` requires `jail: true`.
+- Paths are absolute, without `.`/`..`; the target cannot be `/` or under `/proc`, `/dev`, `/tmp`, `/sys`.
+- Sources cannot be `/`, `/run` (`/var/run`), or anything under `/proc`, `/sys`, `/dev`.
+- Unknown `$aliases`, missing sources of explicit entries and duplicate targets are errors.
+
+Checked again at every start (a failed check refuses the start):
+
+- The working directory cannot be `/`, `/proc`, `/sys`, `/dev`, `/run`, or a top-level host
+  directory (`/usr`, `/etc`, `/var`, `/home`, `/opt`, `/srv`, `/tmp`, `/var/tmp`, ...): the
+  start moves the directory's `tmp/` away and deletes it, and creates `proc/` and `dev/` in it.
+- A source cannot be one of those (compared by inode, so a symlink or bind mount to them
+  is caught too), a kernel filesystem (proc, sysfs, cgroup, ...), or a directory that
+  contains the working directory (`/srv` for a jail in `/srv/myapp` would expose the jail
+  itself and its neighbours; `$essential` entries are exempt, so a jail under `/usr/local`
+  still gets `/usr`).
+- A source is opened without following symlinks a non-root user could have placed:
+  symlinks in root-owned, non-writable directories are followed (`/etc/resolv.conf` ->
+  `../run/...` works), anything else is refused. After mounting, the launcher checks that
+  each mount is the very file or directory the daemon checked (device and inode), and the
+  same for the working directory, so swapping one for a symlink between the check and the
+  mount fails the start ("Stale file handle") instead of mounting the symlink's target.
+- The service user must not be in group `root`.
+
+How it works, and what it guarantees:
+
+- The daemon prepares the working directory as root: it creates the mount points (empty
+  directories such as `usr/`, `etc/`, `proc/`, `dev/`) and the `$essential` symlinks in it,
+  and moves the old `tmp/` away. Nothing there follows a symlink: a mount point the service
+  replaced with a symlink makes the start fail instead. The daemon never reads a whole
+  directory the service controls into memory (however many entries it has).
+- The new `tmp/` (mode 0700, owned by the service user) is created by the jail's init inside
+  the new mount namespace and chowned by descriptor after checking it is the directory just
+  created; the daemon never creates, `chmod`s or `chown`s it by name, so the service cannot
+  swap another directory in to have root change it. Not being world-writable, other host
+  users cannot put files in it either.
+- Only a `tmp/` the jail created is ever deleted: the jail's init marks it with a
+  `trusted.pm-jail-tmp` extended attribute, which only root can set, change, remove or
+  see. A `tmp/` without it (one that existed before the first jailed start, or one the
+  service replaced) is renamed to `tmp.pm-kept-<number>` and left alone, with a log line.
+  On a filesystem without extended attributes nothing can be marked, and any `tmp/`
+  there counts as the jail's.
+- One jail per working directory: the start takes an exclusive `flock` on the working
+  directory, held by `pm-jail` while the jail runs. A second jailed service with the same
+  working directory is refused at start instead of deleting the first one's `/tmp`.
+- The previous run's `tmp/` is renamed to `.pm-tmp-old-<number>` and deleted in the
+  background by `rm -rf` running **as the service user** at the lowest CPU priority, not by
+  the daemon: the service decides what is in it (an arbitrarily deep tree, files it keeps
+  adding), so the deletion can only remove what the service user could remove anyway.
+  At most one cleaner runs per service, in batches of 16 with a 10-minute limit each, and
+  only names of the generated form (`.pm-tmp-old-` and digits) are touched; one the
+  service made up itself is deleted too, as the service user, which it could do anyway. Copies it cannot delete (files put there by
+  root, or a directory the service made unreadable with `chmod 000`) are logged, skipped,
+  and stay until removed by hand; they do not stop the others from being deleted. The
+  cleaner runs outside the service's cgroup (a process there would count as the service
+  running), so the service's `cpu`, `memory` and `io` limits do not apply to it; instead it
+  runs at the lowest CPU and I/O priority (`nice 19`, idle I/O class) with 512 MiB of
+  address space. A directory with so many entries that `rm` needs more fails and is logged
+  like an undeletable copy.
+- The launcher enters private mount, PID, IPC and UTS namespaces, bind-mounts
+  everything (`nosuid`, `nodev`, read-only unless `writable`; flags the host mount already
+  has, such as `ro` or `noexec`, are kept, so `writable: true` cannot make a read-only host
+  mount writable), and `pivot_root`s into the
+  working directory. Only then does it switch to the service user, with `no_new_privs` set
+  (setuid binaries cannot regain privileges), joins a fresh session keyring (the daemon's
+  keys stay out of reach), and execs the command.
+- Binds are not recursive, and that includes the working directory itself: if it or a
+  source has other filesystems mounted below it, the jail sees the directories underneath
+  those mounts (what the mounts hide on the host), not the mounted filesystems, and writes
+  land there. Mount each such filesystem explicitly if the service needs it.
+- A mount inside another mount (e.g. `- { source: /srv/myapp-conf/hosts, target: /etc/hosts }`
+  with `$essential`) needs the path to exist in the outer mount's source (`/etc/hosts` does).
+- `stop_command` runs **inside the running jail** (same files, same PIDs, so
+  `kill $(cat app.pid)` works). Cron jobs run jailed the same way, each run in a fresh jail.
+- Stop signals, `cgroup.kill`, resource limits and restart policies work as for any service.
+  In `ps` a jailed service shows two helpers in its cgroup: `pm-jail` (holds the process the
+  daemon started, passes on the exit code) and `pm-jail-init` (PID 1 inside the jail).
+
+What does my program need mounted? Start from nothing and add what it reads. Tested
+(`tests/supervisor_scenarios.rs`, the `jail_*` scenarios):
+
+| Program | `jail_mounts` | Why |
+|---|---|---|
+| Static binary (Rust `*-musl`, Go `CGO_ENABLED=0`) serving HTTP or files | none | Listening and accepting work without any file; the host reaches it on its port (shared network). Add a read-only mount for content it serves. |
+| Static binary calling out by IP address | none | The network works without files. |
+| Static binary calling out by **name** | `/etc/resolv.conf`, `/etc/hosts` | Without them names do not resolve, not even `localhost`. |
+| Any program making **HTTPS** calls with the system CA store | the CA store: `/etc/pki` (RHEL/EL), `/etc/ssl/certs` (Debian) | Without it, certificate verification fails. On EL, `/etc/pki/tls/certs/ca-bundle.crt` is a symlink into `/etc/pki/ca-trust`, so mounting only `/etc/pki/tls/certs` leaves it dangling: mount `/etc/pki`. Programs that bundle their roots (e.g. rustls with `webpki-roots`) need nothing. |
+| Program that shows local time | `/etc/localtime` | Otherwise UTC, silently. |
+| Dynamically linked program, shell script, Java, Python | `$essential` | The loader (`/lib64/ld-linux-*`), shared libraries, `/bin/sh`. Without it exec fails with "No such file or directory", although the file is there. |
+| Needs random data | none | `getrandom()` needs no file, and `/dev/urandom` is always there. |
+
+Prefer the smallest set. `$essential` is not free: it gives code running in the jail
+`sh`, `curl`, interpreters and the readable part of the host's `/etc`. The scenario
+`jail_static_file_server_needs_no_mounts_and_leaks_nothing` shows the difference: a file
+server with a path-traversal bug (`GET /../../etc/passwd`) leaks nothing with no mounts,
+and serves the host's `/etc/passwd` once `$essential` is mounted.
+
+Note that a single file mount (`/etc/resolv.conf`) pins the file as it was at start: if
+the host replaces it (NetworkManager, systemd-resolved), the service sees the change after
+a restart.
+
+Security notes:
+
+- **Why not root.** Root inside could undo the jail: remount read-only mounts writable,
+  create a device node for the host disk, write `/proc/sys/kernel/core_pattern` (the host
+  kernel then runs a program of its choice as root), or rewrite the host's processmaster
+  binary through `/proc/1/exe` (the jail's init is a fork of the daemon; compare runc
+  CVE-2019-5736). A non-root user can do none of these.
+- **No leaked descriptors.** Every descriptor the daemon opens is close-on-exec, the
+  helpers close everything from fd 3 up, and the service process marks every descriptor
+  from 3 up close-on-exec right before exec, including any the daemon itself inherited
+  from whatever started it. So no host directory handle reaches the service (compare runc
+  CVE-2024-21626; `jail_does_not_pass_on_descriptors_the_daemon_inherited` tests this).
+- **Supplementary groups are kept.** The service keeps the groups of its user (except
+  `root`, which is refused). Inside the jail most powerful groups are inert (`disk` and
+  `kmem` have no devices in the jail's `/dev`, `docker` has no socket unless you mount the
+  directory holding it, e.g. `/run/docker`; a socket file itself cannot be a source), but
+  group permissions on mounted paths apply as usual.
+- **One user per jailed service.** The jail separates files, processes and IPC, but not
+  what the kernel keeps per user: processes of the same user, jailed or not, share its
+  user keyring (`@u`) and per-user limits (number of processes, keys, inotify watches,
+  message queues), and can signal or trace each other where they can see each other
+  (another jail's processes are invisible; host processes of that user are not).
+- **Prefer a root-owned working directory.** If the service user owns the working
+  directory, it can replace the `$essential` symlinks (`bin`, `lib64`, ...) with its own
+  directories; the next start then skips those mounts, and `stop_command` runs the
+  service's own binaries. Still as the same user, so nothing is gained, but it is
+  confusing. A root-owned working directory with writable subdirectories (`data/`, `logs/`)
+  avoids it.
+- **What the jail can see of the host.** `/proc` is the jail's, but `/proc/self/mountinfo`
+  shows the host paths of the mounts, `/proc/self/cgroup` the service's cgroup, and
+  `/proc/1/cmdline` the daemon's command line (the jail's init is a fork of it).
+- **Kernel bugs are not covered.** A kernel privilege escalation reachable by any user
+  (Dirty COW CVE-2016-5195, Dirty Pipe CVE-2022-0847, which wrote into read-only files)
+  works from inside the jail as well, as it does from a container without seccomp. Keep the
+  kernel patched; set `user.max_user_namespaces=0` if nothing on the host needs
+  unprivileged user namespaces.
+
+Limits:
+
+- The jail isolates the filesystem, processes, SysV/POSIX IPC and the hostname. The network
+  is the host's (including abstract Unix sockets); there is no user-namespace remapping.
+- Absolute host paths in `start_command`, environment values or config files must be the
+  paths as seen inside (`/opt/myapp/bin/x` becomes `/bin/x` or `./bin/x`). Logs are written by the
+  daemon from the host side, so `logs:` paths are unaffected.
+- No `/dev/shm`, `/dev/tty` or `/dev/pts`: POSIX shared memory and named semaphores
+  (`shm_open`, `sem_open`, Python `multiprocessing` locks) fail. `/dev` is reserved, so
+  `jail_mounts` cannot add them.
+- No seccomp filter: system calls are not restricted beyond what a non-root user may do.
+- File capabilities do not work in a jail: `no_new_privs` stops `execve` from granting them,
+  so a binary given `cap_net_bind_service` (`add_net_bind_capability`) cannot bind ports
+  below 1024 when jailed; a jailed service with `add_net_bind_capability` is refused when
+  the config loads. Use `net_bind_service: true` instead (see above;
+  `jail_net_bind_service_allows_privileged_ports_and_nothing_else` tests it).
+- Not for container services (they have their own isolation).
 
 ## Container services (podman)
 
@@ -751,6 +1091,9 @@ provisioning:
     mode: "0755"
     add_net_bind_capability: true   # runs: setcap cap_net_bind_service=+ep ./bin/myserver
 ```
+
+(For jailed services, and generally to avoid re-applying it after each upgrade, prefer
+`process.net_bind_service: true`; see "Ports below 1024".)
 
 Root requirements:
 

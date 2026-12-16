@@ -563,6 +563,13 @@ pub(crate) struct LaunchParams {
     pub(crate) resources: Resources,
     /// Child of `cgroup_dir` the process joins (default `run`).
     pub(crate) leaf: String,
+    /// Run inside a jail (a new one, or the running one of the service).
+    pub(crate) jail: Option<std::sync::Arc<crate::pm::jail::Launch>>,
+    /// Keep `CAP_NET_BIND_SERVICE` through the switch to `user` and pass it on through
+    /// exec as an ambient capability.
+    pub(crate) net_bind_service: bool,
+    /// setrlimit (soft = hard) before dropping privileges.
+    pub(crate) limits: crate::pm::app::ProcessLimits,
 }
 
 impl LaunchParams {
@@ -578,6 +585,9 @@ impl LaunchParams {
             inherit_environment: false,
             resources: Resources::default(),
             leaf: "run".to_string(),
+            jail: None,
+            net_bind_service: false,
+            limits: Default::default(),
         }
     }
 }
@@ -819,6 +829,13 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
     apply_resources(&p.cgroup_dir, &p.resources)?;
     let attach_cgroup_dir = p.cgroup_dir.join(&p.leaf);
     ensure_dir(&attach_cgroup_dir)?;
+    if p.jail.is_some() {
+        // A jail sees only its own cgroup (the leaf, see crate::pm::jail): repeat the
+        // limits there so runtimes in it can read them. Equivalent, since every process
+        // of the service is in the leaf. Best effort: without the controllers enabled
+        // for the leaf the files are missing, and the limits still apply from above.
+        let _ = apply_resources(&attach_cgroup_dir, &p.resources);
+    }
 
     // Identity used for the minimal environment below. With no user configured the
     // service runs as the daemon's own identity (root).
@@ -849,6 +866,12 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
             cmd.env(k, v);
         }
     }
+    if p.jail.is_some() {
+        // The user's home is not in the jail: point HOME at the jail's root (the working
+        // directory), where programs that keep state under ~ (caches, certificates,
+        // keys) can write. An explicit `environment:` HOME still wins.
+        cmd.env("HOME", "/");
+    }
     for (k, v) in &p.environment {
         cmd.env(k, v);
     }
@@ -864,6 +887,29 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
     // it between fork and exec in a multi-threaded process can deadlock the child
     // forever on a lock held by a thread that does not exist post-fork.
     let creds = resolve_credentials(p.user.as_deref(), p.group.as_deref())?;
+    // A jail is only a boundary for an unprivileged process (load-time validation
+    // refuses root by name; this also catches a uid-0 alias).
+    if p.jail.is_some() {
+        anyhow::ensure!(nix::unistd::geteuid().is_root(), "a jail needs processmaster to run as root");
+        anyhow::ensure!(
+            creds.as_ref().is_some_and(|c| c.uid != 0 && c.gid != 0 && !c.groups.contains(&0)),
+            "a jailed service must run as a non-root user and group, and not be in group root"
+        );
+    }
+    let jail = p.jail.clone();
+    let net_bind_service = p.net_bind_service;
+    let limits = p.limits;
+    if net_bind_service {
+        anyhow::ensure!(nix::unistd::geteuid().is_root(), "net_bind_service needs processmaster to run as root");
+        anyhow::ensure!(
+            creds.as_ref().is_some_and(|c| c.uid != 0),
+            "net_bind_service needs a non-root service user"
+        );
+        anyhow::ensure!(
+            own_capability(CAP_NET_BIND_SERVICE),
+            "net_bind_service: processmaster itself does not have CAP_NET_BIND_SERVICE (permitted and bounding set), so it cannot pass it on; check the unit's CapabilityBoundingSet"
+        );
+    }
 
     // Preflight in parent: ensure we can at least open cgroup.procs for write.
     // This does NOT move the parent into the cgroup (only writing a pid would).
@@ -877,7 +923,9 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
     // Child-side setup order:
     // - detach from processmaster's controlling terminal (setsid)
     // - attach to cgroup (requires only write access to cgroup.procs)
+    // - jailed: enter the jail (namespaces, mounts, pivot_root; see crate::pm::jail)
     // - optionally drop gid/uid
+    // - jailed: no_new_privs
     // - then exec
     unsafe {
         cmd.pre_exec(move || {
@@ -889,6 +937,27 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
             // the raw OS error code. The parent only reliably receives errno from pre_exec failures.
             let mut f = std::fs::OpenOptions::new().write(true).open(&cgroup_procs)?;
             f.write_all(b"0\n")?;
+            drop(f);
+
+            // While still root: raising a hard limit needs CAP_SYS_RESOURCE, which the
+            // service will not have (and in a jail could never get).
+            set_limit(libc::RLIMIT_NOFILE, limits.open_files)?;
+            set_limit(libc::RLIMIT_MEMLOCK, limits.locked_memory)?;
+
+            // Returns only in the process that execs the service, inside the jail.
+            if let Some(j) = jail.as_deref() {
+                j.enter()?;
+                // A fresh, empty session keyring instead of the daemon's (whose keys
+                // the service would otherwise possess). Made while still root, so it
+                // is not charged to the service user's key quota, which the service
+                // could fill to make every later start fail.
+                const KEYCTL_JOIN_SESSION_KEYRING: libc::c_long = 1;
+                if libc::syscall(libc::SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, std::ptr::null::<libc::c_char>()) < 0
+                    && *libc::__errno_location() != libc::ENOSYS
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
 
             // Drop privileges if requested. Everything below is a bare syscall: no
             // allocation, no locks, no NSS. Errors return the raw errno so the parent
@@ -906,6 +975,10 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
                 if libc::setgid(c.gid) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // Keep the permitted set through setuid, to pick one capability from it.
+                if net_bind_service && libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 if libc::setuid(c.uid) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -918,12 +991,111 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
                 {
                     return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
                 }
+                if net_bind_service {
+                    keep_only_net_bind_service()?;
+                }
+            }
+            if jail.is_some() {
+                // setuid binaries inside the jail must not regain privileges.
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // No descriptor of the daemon's may reach the service: one on a host
+                // directory is a way out of the jail (cf. runc CVE-2024-21626). Our own
+                // opens are all O_CLOEXEC, but the daemon may have inherited others.
+                // Mark, not close: std's exec-error pipe must stay open until exec.
+                crate::pm::jail::cloexec_from(3);
             }
             Ok(())
         });
     }
 
     Ok(cmd)
+}
+
+/// setrlimit(resource, value) for soft and hard; `u64::MAX` is unlimited.
+#[cfg(target_env = "gnu")]
+type RlimitResource = libc::__rlimit_resource_t;
+#[cfg(not(target_env = "gnu"))]
+type RlimitResource = libc::c_int;
+
+fn set_limit(resource: RlimitResource, value: Option<u64>) -> std::io::Result<()> {
+    let Some(v) = value else { return Ok(()) };
+    let v = if v == u64::MAX { libc::RLIM_INFINITY } else { v as libc::rlim_t };
+    let lim = libc::rlimit { rlim_cur: v, rlim_max: v };
+    // SAFETY: valid pointer to a local; async-signal-safe.
+    if unsafe { libc::setrlimit(resource, &lim) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+const CAP_NET_BIND_SERVICE: u32 = 10;
+
+/// Is capability `cap` in this process's permitted and bounding sets?
+fn own_capability(cap: u32) -> bool {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else { return false };
+    let set = |k: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+            .unwrap_or(0)
+    };
+    let bit = 1u64 << cap;
+    set("CapPrm:") & bit != 0 && set("CapBnd:") & bit != 0
+}
+
+/// After setuid with keep-caps: reduce the permitted set to `CAP_NET_BIND_SERVICE` and
+/// make it ambient, so the service gets it at exec (an ordinary binary's capabilities
+/// come from the ambient set; `no_new_privs` does not block this, nothing is gained).
+/// Checked by reading back: if anything else were left permitted, the service could
+/// raise it. Async-signal-safe (bare syscalls).
+///
+/// # Safety
+/// Only call from a `pre_exec` hook, after setuid.
+unsafe fn keep_only_net_bind_service() -> std::io::Result<()> {
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: libc::c_int,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, PartialEq)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let bit = 1u32 << CAP_NET_BIND_SERVICE;
+    let want = [Data { effective: 0, permitted: bit, inheritable: bit }, Data::default()];
+    let mut hdr = Header { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    unsafe {
+        if libc::syscall(libc::SYS_capset, &mut hdr as *mut Header, want.as_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut got = [Data::default(); 2];
+        let mut hdr = Header { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+        if libc::syscall(libc::SYS_capget, &mut hdr as *mut Header, got.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if got != want {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        if libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_RAISE, CAP_NET_BIND_SERVICE as libc::c_ulong, 0, 0) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::prctl(libc::PR_SET_KEEPCAPS, 0, 0, 0, 0) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// The numeric uid/gid a service runs as (`process.user` / `process.group`).
+pub(crate) fn service_ids(user: Option<&str>, group: Option<&str>) -> anyhow::Result<Option<(u32, u32)>> {
+    Ok(resolve_credentials(user, group)?.map(|c| (c.uid, c.gid)))
 }
 
 /// Convenience wrapper over [`build_command`] + `spawn()`.

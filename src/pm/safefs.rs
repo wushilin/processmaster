@@ -227,6 +227,37 @@ pub(crate) fn open_dir_safely(path: &Path, create: bool) -> anyhow::Result<Owned
     Ok(dir)
 }
 
+/// Open `path` (a file or a directory) as an `O_PATH` descriptor, following only
+/// symlinks root placed in root-controlled directories (e.g. `/etc/resolv.conf` ->
+/// `../run/...`). A symlink anywhere a user could have put it, including the final
+/// component, is refused.
+pub(crate) fn open_path_safely(path: &Path) -> anyhow::Result<OwnedFd> {
+    let (anchor, rest) = split_trusted_prefix(path)?;
+    let anchor_c = cstr(anchor.as_os_str())?;
+    // SAFETY: valid NUL-terminated path.
+    let fd = check_rc(unsafe { libc::open(anchor_c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) })
+        .with_context(|| format!("open {}", anchor.display()))?;
+    // SAFETY: freshly returned fd.
+    let mut cur = unsafe { OwnedFd::from_raw_fd(fd) };
+    let Some((last, parents)) = rest.split_last() else { return Ok(cur) };
+    let mut walked = anchor;
+    for c in parents {
+        walked.push(c);
+        cur = open_subdir_nofollow(&cur, c).with_context(|| {
+            format!("open {} (a symlink here is refused: a non-root user controls this directory)", walked.display())
+        })?;
+    }
+    walked.push(last);
+    let f = openat(&cur, last, libc::O_PATH | libc::O_NOFOLLOW, 0).with_context(|| format!("open {}", walked.display()))?;
+    let st = fstat(&f)?;
+    anyhow::ensure!(
+        !is_lnk_mode(st.st_mode),
+        "{} is a symlink in a directory a non-root user controls; refusing to follow it as root",
+        walked.display()
+    );
+    Ok(f)
+}
+
 /// Safely open the parent directory of `path` and return it with the final component.
 pub(crate) fn open_parent_safely(path: &Path, create: bool) -> anyhow::Result<(OwnedFd, OsString)> {
     let name = path
@@ -336,6 +367,27 @@ pub(crate) fn set_net_bind_capability(file: &impl AsRawFd) -> io::Result<()> {
         )
     })
     .map(|_| ())
+}
+
+/// Does `dir` have any entry? Reads at most one: the directory may be huge.
+pub(crate) fn dir_has_entries(dir: &impl AsRawFd) -> io::Result<bool> {
+    Ok(fs::read_dir(proc_fd_path(dir))?.next().transpose()?.is_some())
+}
+
+/// Up to `max` entry names in `dir` matching `pred`, streaming: memory stays bounded
+/// however many entries the directory has.
+pub(crate) fn find_entries(dir: &impl AsRawFd, max: usize, pred: impl Fn(&OsStr) -> bool) -> io::Result<Vec<OsString>> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(proc_fd_path(dir))? {
+        let n = e?.file_name();
+        if pred(&n) {
+            out.push(n);
+            if out.len() >= max {
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Entry names in the directory `dir` (excluding `.`/`..`).

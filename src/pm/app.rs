@@ -351,6 +351,19 @@ pub struct AppDefinition {
     #[serde(default)]
     pub container: Option<crate::pm::container::ContainerSpec>,
 
+    /// Set for jailed services (`process.jail: true`).
+    #[serde(default)]
+    pub jail: Option<crate::pm::jail::JailSpec>,
+
+    /// `process.net_bind_service`: start the service with `CAP_NET_BIND_SERVICE` as an
+    /// ambient capability (bind ports below 1024 as a non-root user; works in a jail).
+    #[serde(default)]
+    pub net_bind_service: bool,
+
+    /// `process.limits`: per-process resource limits (setrlimit), soft = hard.
+    #[serde(default)]
+    pub limits: ProcessLimits,
+
     #[serde(skip)]
     pub source_file: Option<PathBuf>,
 
@@ -641,6 +654,52 @@ pub(crate) struct ProcessSection {
     /// See `AppDefinition::inherit_environment`.
     #[serde(default)]
     inherit_environment: bool,
+    /// Run in a jail: the working directory becomes `/` (see `crate::pm::jail`).
+    #[serde(default)]
+    jail: bool,
+    /// Host paths visible in the jail (`$essential`, `/path`, or `{source, target, writable}`).
+    #[serde(default)]
+    jail_mounts: Option<crate::pm::jail::JailMountsYaml>,
+    /// See `AppDefinition::net_bind_service`.
+    #[serde(default)]
+    net_bind_service: bool,
+    /// See `AppDefinition::limits`.
+    #[serde(default)]
+    limits: Option<ProcessLimitsYaml>,
+}
+
+/// `process.limits` as written.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessLimitsYaml {
+    /// RLIMIT_NOFILE: open files and sockets.
+    #[serde(default)]
+    open_files: Option<u64>,
+    /// RLIMIT_MEMLOCK: a size ("64MiB") or "unlimited".
+    #[serde(default)]
+    locked_memory: Option<String>,
+}
+
+/// Resource limits a service's processes start with (soft and hard both set).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessLimits {
+    pub open_files: Option<u64>,
+    /// Bytes; `u64::MAX` is unlimited.
+    pub locked_memory: Option<u64>,
+}
+
+impl ProcessLimitsYaml {
+    fn lower(self, application: &str) -> anyhow::Result<ProcessLimits> {
+        let locked_memory = match self.locked_memory.as_deref().map(str::trim) {
+            None => None,
+            Some(v) if v.eq_ignore_ascii_case("unlimited") => Some(u64::MAX),
+            Some(v) => Some(
+                crate::pm::daemon::parse_size_spec_bytes(v)
+                    .map_err(|e| anyhow::anyhow!("service {application}: process.limits.locked_memory: {e}"))?,
+            ),
+        };
+        Ok(ProcessLimits { open_files: self.open_files, locked_memory })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -836,23 +895,10 @@ impl AppConfigFile {
             }
         };
 
-        // The application name is interpolated into cgroup directory paths
-        // (`<master>/pm-<app>`) and into log/event output, so it must not be able to
-        // escape that directory or carry control characters.
-        validate_application_name(&application)?;
-
         // Mutual exclusivity: schedule vs restart_policy
         if process.schedule.is_some() && self.restart_policy.is_some() {
             anyhow::bail!(
                 "service {}: `process.schedule` and `restart_policy` are mutually exclusive",
-                application
-            );
-        }
-        // Scheduled jobs are never auto-started (the schedule starts them), so
-        // `auto_start: false` there would look meaningful while doing nothing.
-        if process.schedule.is_some() && self.global.as_ref().is_some_and(|g| !g.auto_start) {
-            anyhow::bail!(
-                "service {}: `global.auto_start` applies to services, not scheduled jobs (`process.schedule`)",
                 application
             );
         }
@@ -890,13 +936,6 @@ impl AppConfigFile {
 
         let schedule_not_before_ms = parse_schedule_boundary_ms(process.not_before.clone(), "process.not_before", false)?;
         let schedule_not_after_ms = parse_schedule_boundary_ms(process.not_after.clone(), "process.not_after", true)?;
-        if let (Some(nb), Some(na)) = (schedule_not_before_ms, schedule_not_after_ms) {
-            anyhow::ensure!(
-                na >= nb,
-                "service {}: process.not_after must be >= process.not_before",
-                application
-            );
-        }
 
         let schedule_max_time_per_run_ms: Option<u64> = match process.max_time_per_run.clone() {
             None => None,
@@ -950,31 +989,13 @@ impl AppConfigFile {
         // working_directory and is the default when working_directory is omitted.
         // config_directory definitions must spell working_directory absolutely, or omit
         // it for ${auto_service_directory}/${application}.
-        if let Some(d) = app_dir {
-            anyhow::ensure!(d.is_absolute(), "service {application}: app dir {} is not absolute", d.display());
-        }
         let working_directory = match process.working_directory {
             Some(wd) => {
                 let wd = expand_app_dir_path(wd, app_dir)
                     .map_err(|e| anyhow::anyhow!("service {application}: process.working_directory: {e}"))?;
-                // Log and provisioning paths are opened under it by the symlink-safe
-                // walker, which refuses '..'; say so here rather than at first start.
-                anyhow::ensure!(
-                    !wd.components().any(|c| matches!(c, std::path::Component::ParentDir)),
-                    "service {application}: process.working_directory {} must not contain '..'",
-                    wd.display()
-                );
                 match app_dir {
                     Some(d) => d.join(wd), // join() keeps an absolute path as-is
-                    None => {
-                        anyhow::ensure!(
-                            wd.is_absolute(),
-                            "service {application}: process.working_directory {} must be absolute \
-                             (relative paths are only resolved for auto services)",
-                            wd.display()
-                        );
-                        wd
-                    }
+                    None => wd,            // must be absolute: see app_rules
                 }
             }
             None => match app_dir {
@@ -1040,25 +1061,6 @@ impl AppConfigFile {
             None => None,
             Some(sec) => {
                 let ctx = |e: anyhow::Error| anyhow::anyhow!("service {application}: {e:#}");
-                if let Some(m) = resources.max_memory.as_deref() {
-                    let m = normalize_memory_string(m).map_err(ctx)?;
-                    if m != "MAX" {
-                        let bytes = crate::pm::daemon::parse_size_spec_bytes(&m)
-                            .map_err(|e| anyhow::anyhow!("service {application}: resources.max_memory: {e}"))?;
-                        anyhow::ensure!(
-                            bytes >= crate::pm::container::MIN_CONTAINER_MEMORY_BYTES,
-                            "service {application}: resources.max_memory {m} is below 64MiB; podman itself \
-                             needs about 20MB inside the service cgroup to start a container"
-                        );
-                    }
-                }
-                if let Some(n) = resources.max_pids {
-                    anyhow::ensure!(
-                        n >= crate::pm::container::MIN_CONTAINER_PIDS,
-                        "service {application}: resources.max_pids {n} is below 64; podman itself needs \
-                         about 20 tasks inside the service cgroup to start a container"
-                    );
-                }
                 let expand = |s: &str| expand_app_dir(s, app_dir);
                 Some(
                     crate::pm::container::lower_container_section(sec, &working_directory, &expand)
@@ -1098,21 +1100,6 @@ impl AppConfigFile {
                                 application
                             );
                         }
-                    if let Some(t) = rp.tolerance.as_ref()
-                        && t.max_restarts > 500 {
-                            anyhow::bail!(
-                                "service {}: restart_policy.tolerance.max_restarts={} exceeds limit 500",
-                                application,
-                                t.max_restarts
-                            );
-                        }
-                    if let Some(b) = rp.restart_backoff_ms {
-                        anyhow::ensure!(
-                            b <= MAX_DURATION_MS,
-                            "service {}: restart_policy.restart_backoff_ms={b} exceeds {MAX_DURATION_MS} (30 days)",
-                            application
-                        );
-                    }
                     Some(RestartConfig {
                         policy: RestartPolicy::String(rp.policy),
                         restart_backoff_ms: rp.restart_backoff_ms.unwrap_or_else(default_restart_backoff_ms),
@@ -1163,24 +1150,12 @@ impl AppConfigFile {
             None
         };
 
-        // Validate cpu at load, not first at start, so a bad value is reported by
-        // `pmctl update` instead of surfacing as a start failure later.
-        if let Some(cpu) = resources.max_cpu.as_deref() {
-            let t = cpu.trim();
-            if !t.is_empty() && !t.eq_ignore_ascii_case("max") {
-                parse_cpu_millicores(t).map_err(|e| anyhow::anyhow!("service {application}: resources.max_cpu: {e}"))?;
-            }
-        }
-        if let Some(n) = resources.max_pids {
-            anyhow::ensure!(n >= 1, "service {application}: resources.max_pids must be at least 1");
-        }
-        if let Some(g) = process.stop_grace_period_ms {
-            anyhow::ensure!(
-                g <= MAX_DURATION_MS,
-                "service {application}: stop_grace_period_ms={g} exceeds {MAX_DURATION_MS} (30 days)"
-            );
-        }
-        Ok(AppDefinition {
+        let jail = crate::pm::jail::lower(&application, process.jail, process.jail_mounts)?;
+        let limits = match process.limits {
+            Some(l) => l.lower(&application)?,
+            None => ProcessLimits::default(),
+        };
+        let def = AppDefinition {
             application,
             working_directory,
             log_stdout,
@@ -1219,9 +1194,14 @@ impl AppConfigFile {
             schedule_max_time_per_run_ms,
             provisioning,
             container,
+            jail,
+            net_bind_service: process.net_bind_service,
+            limits,
             source_file,
             source_mtime_ms: None,
-        })
+        };
+        crate::pm::app_rules::validate(&def)?;
+        Ok(def)
     }
 }
 
@@ -1684,6 +1664,68 @@ process:
         }
         let err = parse_auto("application: web\nprocess:\n  environment: FOO=bar\n").unwrap_err();
         assert!(format!("{err:#}").contains("must be a map"), "{err:#}");
+    }
+
+    #[test]
+    fn file_capability_is_refused_for_a_jailed_service() {
+        let y = "application: web\nprocess:\n  start_command: [./srv]\n  user: nobody\n  jail: true\nprovisioning:\n  - path: ./srv\n    add_net_bind_capability: true\n";
+        let err = parse_auto(y).unwrap_err();
+        assert!(format!("{err:#}").contains("net_bind_service"), "{err:#}");
+        assert!(parse_auto(&y.replace("  jail: true\n", "")).is_ok());
+    }
+
+    #[test]
+    fn process_limits_parse_and_validate() {
+        let base = "application: web\nprocess:\n  start_command: [./srv]\n";
+        let d = parse_auto(&format!("{base}  limits: {{open_files: 65536, locked_memory: 64MiB}}\n")).unwrap();
+        assert_eq!(d.limits, ProcessLimits { open_files: Some(65536), locked_memory: Some(64 << 20) });
+        let d = parse_auto(&format!("{base}  limits: {{locked_memory: unlimited}}\n")).unwrap();
+        assert_eq!(d.limits, ProcessLimits { open_files: None, locked_memory: Some(u64::MAX) });
+        assert_eq!(parse_auto(base).unwrap().limits, ProcessLimits::default());
+        for (bad, needle) in [
+            ("{open_files: 0}", "open_files"),
+            ("{open_files: 2000000000}", "open_files"),
+            ("{locked_memory: lots}", "locked_memory"),
+            ("{max_procs: 5}", "unknown field"),
+        ] {
+            let err = parse_auto(&format!("{base}  limits: {bad}\n")).unwrap_err();
+            assert!(format!("{err:#}").contains(needle), "{bad}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn jail_requires_a_non_root_user() {
+        let base = "application: web\nprocess:\n  start_command: [./srv]\n  jail: true\n";
+        for user in ["", "  user: \"\"\n", "  user: root\n", "  user: \"0\"\n", "  user: \" root \"\n"] {
+            let err = parse_auto(&format!("{base}{user}")).unwrap_err();
+            assert!(format!("{err:#}").contains("process.jail"), "{user:?}: {err:#}");
+        }
+        assert!(parse_auto(&format!("{base}  user: nobody\n")).unwrap().jail.is_some());
+    }
+
+    #[test]
+    fn process_limits_are_refused_for_container_services() {
+        // Under container: it is not a known key; with process: next to container:, the
+        // definition is refused as a whole.
+        for y in [
+            "application: web\ncontainer: {image: x, limits: {open_files: 1024}}\n",
+            "application: web\ncontainer: {image: x}\nprocess: {start_command: [./x], limits: {open_files: 1024}}\n",
+        ] {
+            let err = parse_auto(y).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("limits") || msg.contains("cannot both be set"), "{y}: {msg}");
+        }
+    }
+
+    #[test]
+    fn net_bind_service_needs_a_non_root_user() {
+        let base = "application: web\nprocess:\n  start_command: [./srv]\n  net_bind_service: true\n";
+        for user in ["", "  user: root\n", "  user: '0'\n"] {
+            let err = parse_auto(&format!("{base}{user}")).unwrap_err();
+            assert!(format!("{err:#}").contains("net_bind_service"), "{user:?}: {err:#}");
+        }
+        assert!(parse_auto(&format!("{base}  user: nobody\n")).unwrap().net_bind_service);
+        assert!(!parse_auto("application: web\nprocess:\n  start_command: [./srv]\n").unwrap().net_bind_service);
     }
 
     #[test]

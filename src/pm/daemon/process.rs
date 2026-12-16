@@ -290,7 +290,21 @@ pub(super) fn spawn_launcher_child(cfg: &MasterConfig, def: &AppDefinition) -> a
             if fs::read_to_string(&oom_group).is_ok_and(|v| v.trim() == "1") {
                 let _ = fs::write(&oom_group, "0\n");
             }
-            build_launch_params_for_app(cfg, def, &argv, Some(def.application.clone()))?
+            let mut lp = build_launch_params_for_app(cfg, def, &argv, Some(def.application.clone()))?;
+            lp.net_bind_service = def.net_bind_service;
+            if let Some(spec) = &def.jail {
+                // Before prepare changes anything in the working directory.
+                anyhow::ensure!(geteuid().is_root(), "jail for {}: processmaster must run as root", def.application);
+                let owner = cgroup::service_ids(def.user.as_deref(), def.group.as_deref())?
+                    .ok_or_else(|| anyhow::anyhow!("jail for {}: no service user", def.application))?;
+                let (plan, notes) = crate::pm::jail::prepare(&def.working_directory, spec, owner)
+                    .with_context(|| format!("jail for {} (refuse to start)", def.application))?;
+                for n in notes {
+                    pm_event("jail", Some(&def.application), n);
+                }
+                lp.jail = Some(std::sync::Arc::new(crate::pm::jail::Launch::New(plan)));
+            }
+            lp
         }
         Some(spec) => podman::container_launch_params(cfg, def, spec)?,
     };
@@ -306,7 +320,10 @@ pub(super) fn spawn_launcher_child(cfg: &MasterConfig, def: &AppDefinition) -> a
     // not close fd 0, so without this a daemon started from a terminal leaks that
     // terminal to every supervised service.
     cmd.stdin(Stdio::null());
-    let mut child = match cmd.spawn() {
+    let watch = spawn_watchdog(&lp.cgroup_dir, Instant::now() + START_SPAWN_LIMIT, &def.application, "start", "the service");
+    let spawn = cmd.spawn();
+    watch.spawned();
+    let mut child = match spawn {
         Ok(c) => c,
         Err(e) => {
             // `Command::spawn` may fail due to exec errors OR due to `pre_exec` errors.
@@ -697,12 +714,62 @@ pub(super) fn build_launch_params_for_app(
     }
 
     lp.inherit_environment = def.inherit_environment;
+    lp.limits = def.limits;
 
     // Resources (best-effort).
     lp.resources = resources_for_app(def)?;
 
     Ok(lp)
 }
+
+/// How long a service's process may take from fork to exec before its cgroup is killed.
+const START_SPAWN_LIMIT: Duration = Duration::from_secs(60);
+
+/// spawn() blocks until the child has exec'd, and the child runs as the service user for
+/// a few syscalls before that, so another process of that user can SIGSTOP it there and
+/// hang the caller. Kill the cgroup at `deadline` unless [`SpawnWatch::spawned`] was
+/// called by then; SIGKILL ends a stopped child too.
+struct SpawnWatch(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+const WATCH_PENDING: u8 = 0;
+const WATCH_SPAWNED: u8 = 1;
+const WATCH_KILLING: u8 = 2;
+
+impl SpawnWatch {
+    /// spawn() returned. Exactly one of this and the watchdog's kill wins, so a service
+    /// whose spawn returned first is never killed by the watchdog.
+    fn spawned(&self) {
+        use std::sync::atomic::Ordering::AcqRel;
+        let _ = self.0.compare_exchange(WATCH_PENDING, WATCH_SPAWNED, AcqRel, std::sync::atomic::Ordering::Acquire);
+    }
+}
+
+fn spawn_watchdog(cgroup_dir: &Path, deadline: Instant, app: &str, component: &'static str, what: &'static str) -> SpawnWatch {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(WATCH_PENDING));
+    let flag = state.clone();
+    let kill = cgroup_dir.join("cgroup.kill");
+    let app_name = app.to_string();
+    let app = app_name.clone();
+    let started = std::thread::Builder::new().name("pm-spawn-watch".into()).spawn(move || {
+        while Instant::now() < deadline {
+            if flag.load(Acquire) != WATCH_PENDING {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if flag.compare_exchange(WATCH_PENDING, WATCH_KILLING, AcqRel, Acquire).is_ok() {
+            pm_event(component, Some(&app), format!("{what} did not start by the deadline; killing the cgroup"));
+            let _ = fs::write(&kill, "1\n");
+        }
+    });
+    if let Err(e) = started {
+        // Without a watchdog the spawn is merely unguarded, as it was before.
+        pm_event(component, Some(&app_name), format!("cannot start the spawn watchdog: {e}"));
+    }
+    SpawnWatch(state)
+}
+
 
 pub(super) fn run_stop_command_in_context(
     cfg: &MasterConfig,
@@ -713,7 +780,14 @@ pub(super) fn run_stop_command_in_context(
 ) -> anyhow::Result<std::process::ExitStatus> {
     // Run stop_command in the *same* app cgroup: on timeout/escalation we want `cgroup.kill`
     // to kill everything, including a stuck stop helper.
-    let lp = build_launch_params_for_app(cfg, def, argv, Some(format!("{name}.stop")))?;
+    let mut lp = build_launch_params_for_app(cfg, def, argv, Some(format!("{name}.stop")))?;
+    // A jailed service's stop_command runs inside its running jail: same files, same
+    // PIDs (so `kill $(cat app.pid)` works).
+    if def.jail.is_some() {
+        let plan = crate::pm::jail::enter_plan(&lp.cgroup_dir)
+            .with_context(|| format!("stop_command for {}", def.application))?;
+        lp.jail = Some(std::sync::Arc::new(crate::pm::jail::Launch::Enter(plan)));
+    }
 
     let mut cmd = cgroup::build_command(&lp)?;
     // Stop command output:
@@ -734,7 +808,10 @@ pub(super) fn run_stop_command_in_context(
         cmd.stderr(Stdio::null());
     }
 
-    let mut child = cmd.spawn().with_context(|| format!("spawn stop_command app={}", def.application))?;
+    let watch = spawn_watchdog(&lp.cgroup_dir, stop_deadline, &def.application, "stop", "stop_command");
+    let spawn = cmd.spawn();
+    watch.spawned();
+    let mut child = spawn.with_context(|| format!("spawn stop_command app={}", def.application))?;
     if let (Some(p), Some(s)) = (stdout_path, child.stdout.take()) {
         spawn_log_pump_stdout_async(def.clone(), p, s);
     }

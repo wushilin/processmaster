@@ -28,6 +28,8 @@ const APP: &str = "svc";
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
+type SetupFn = Box<dyn Fn(&Path)>;
+
 /// Knobs for the one service each scenario runs.
 struct Service {
     script: &'static str,
@@ -36,11 +38,32 @@ struct Service {
     stop_grace_period_ms: u64,
     max_pids: Option<u64>,
     auto_start: bool,
+    /// Replaces `["/bin/sh", "-c", script]` (a YAML flow list).
+    start_command: Option<String>,
+    /// Extra lines for the `process:` section, each indented two spaces. `%DIR%` is
+    /// replaced by the harness directory.
+    process_extra: String,
+    /// Runs before the daemon starts, with the harness directory (work is `<dir>/work`).
+    setup: Option<SetupFn>,
+    /// Start the daemon with an inherited (non-CLOEXEC) descriptor on the host's `/`
+    /// at this fd number, as a careless parent process might leave it.
+    leak_root_fd: Option<i32>,
 }
 
 impl Service {
     fn new(script: &'static str) -> Self {
-        Service { script, policy: "always", max_restarts: 50, stop_grace_period_ms: 2_000, max_pids: None, auto_start: true }
+        Service {
+            script,
+            policy: "always",
+            max_restarts: 50,
+            stop_grace_period_ms: 2_000,
+            max_pids: None,
+            auto_start: true,
+            start_command: None,
+            process_extra: String::new(),
+            setup: None,
+            leak_root_fd: None,
+        }
     }
     fn policy(mut self, p: &'static str) -> Self {
         self.policy = p;
@@ -62,6 +85,22 @@ impl Service {
         self.auto_start = on;
         self
     }
+    /// A jailed service running the static probe with `ops` (see tests/support/jail_probe.rs).
+    fn jailed_probe(ops: &[&str], mounts_yaml: &str) -> Self {
+        let argv: Vec<String> = std::iter::once("./jail_probe".to_string()).chain(ops.iter().map(|s| s.to_string())).collect();
+        let mut s = Service::new("unused").policy("never");
+        s.start_command = Some(serde_json::to_string(&argv).unwrap());
+        s.process_extra = format!("  user: nobody\n  jail: true\n{mounts_yaml}");
+        s
+    }
+    fn process_extra(mut self, yaml: &str) -> Self {
+        self.process_extra.push_str(yaml);
+        self
+    }
+    fn setup(mut self, f: impl Fn(&Path) + 'static) -> Self {
+        self.setup = Some(Box::new(f));
+        self
+    }
 }
 
 /// A private daemon with one service. Dropping it stops the daemon and removes its
@@ -71,6 +110,8 @@ struct Harness {
     sock: PathBuf,
     cgroup: PathBuf,
     daemon: Option<Child>,
+    /// See `Service::leak_root_fd`; applied to every daemon this harness spawns.
+    leak_root_fd: Option<i32>,
 }
 
 impl Harness {
@@ -110,22 +151,33 @@ impl Harness {
             String::new()
         };
         let resources = svc.max_pids.map(|n| format!("resources:\n  max_pids: {n}\n")).unwrap_or_default();
+        let start_command = svc.start_command.clone().unwrap_or_else(|| format!("[\"/bin/sh\", \"-c\", {script}]"));
+        if let Some(f) = &svc.setup {
+            f(&dir);
+        }
         write_trusted(
             &dir.join("conf.d").join(format!("{APP}.yaml")),
             &format!(
                 "application: {APP}\n\
                  global:\n  auto_start: {}\n\
-                 process:\n  working_directory: {}\n  start_command: [\"/bin/sh\", \"-c\", {script}]\n  \
-                 stop_grace_period_ms: {}\n\
+                 process:\n  working_directory: {}\n  start_command: {start_command}\n  \
+                 stop_grace_period_ms: {}\n{}\
                  restart_policy:\n  policy: {}\n{tolerance}{resources}",
                 svc.auto_start,
                 work.display(),
                 svc.stop_grace_period_ms,
+                svc.process_extra.replace("%DIR%", &dir.display().to_string()),
                 svc.policy,
             ),
         );
 
-        let mut h = Harness { dir, sock, cgroup: PathBuf::from("/sys/fs/cgroup").join(&name), daemon: None };
+        let mut h = Harness {
+            dir,
+            sock,
+            cgroup: PathBuf::from("/sys/fs/cgroup").join(&name),
+            daemon: None,
+            leak_root_fd: svc.leak_root_fd,
+        };
         h.spawn_daemon();
         h
     }
@@ -138,15 +190,30 @@ impl Harness {
             .append(true)
             .open(self.dir.join("daemon.out"))
             .unwrap();
-        let daemon = Command::new(env!("CARGO_BIN_EXE_processmaster"))
-            .arg("-c")
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_processmaster"));
+        cmd.arg("-c")
             .arg(self.dir.join("config.yaml"))
             .current_dir(&self.dir)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .expect("spawn processmaster");
+            .stderr(log);
+        let host_root = std::fs::File::open("/").unwrap();
+        if let Some(n) = self.leak_root_fd {
+            use std::os::fd::AsRawFd as _;
+            use std::os::unix::process::CommandExt as _;
+            let fd = host_root.as_raw_fd();
+            // SAFETY: dup2 is async-signal-safe; the copy is not close-on-exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::dup2(fd, n) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let daemon = cmd.spawn().expect("spawn processmaster");
+        drop(host_root);
         self.daemon = Some(daemon);
         self.wait_for("the daemon to answer", Duration::from_secs(15), || {
             rpc::client_call(&self.sock, Request::ServerVersion).map(|r| r.ok).unwrap_or(false)
@@ -576,4 +643,678 @@ fn auto_start_false_running_service_survives_a_daemon_crash() {
     // Still supervised afterwards.
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(h.status().actual, "RUNNING");
+}
+
+// ---- jails ---------------------------------------------------------------------------
+//
+// The jailed service runs tests/support/jail_probe.rs, built statically for musl so it
+// needs nothing from the host: it lists directories and tries reads and writes, one
+// line of output per operation, into the service's stdout log.
+
+/// Build the static probe once per test process.
+fn probe_binary() -> PathBuf {
+    static PROBE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PROBE
+        .get_or_init(|| {
+            let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("jail_probe");
+            // The toolchain's own rustc (next to the cargo that built this test), so it
+            // also works under sudo, where rustup's proxies have no HOME to go by.
+            let rustc = Path::new(env!("CARGO")).with_file_name("rustc");
+            let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/jail_probe.rs");
+            let target = format!("{}-unknown-linux-musl", std::env::consts::ARCH);
+            let st = Command::new(&rustc)
+                .args(["--edition", "2024", "-O", "--target", &target, "-o"])
+                .arg(&out)
+                .arg(&src)
+                .status()
+                .unwrap_or_else(|e| panic!("run {}: {e}", rustc.display()));
+            assert!(st.success(), "building the jail probe failed (is the {target} target installed?)");
+            out
+        })
+        .clone()
+}
+
+fn nobody() -> (nix::unistd::Uid, nix::unistd::Gid) {
+    let u = nix::unistd::User::from_name("nobody").unwrap().expect("user nobody");
+    (u.uid, u.gid)
+}
+
+/// The usual jail setup: probe installed, working directory owned by the service user.
+fn install_probe(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let work = dir.join("work");
+    let dst = work.join("jail_probe");
+    std::fs::copy(probe_binary(), &dst).unwrap();
+    std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (uid, gid) = nobody();
+    nix::unistd::chown(&work, Some(uid), Some(gid)).unwrap();
+}
+
+impl Harness {
+    fn stdout_log(&self) -> String {
+        std::fs::read_to_string(self.work().join("logs/stdout.log")).unwrap_or_default()
+    }
+
+    /// Wait for the probe's final `echo:END`, then return its output.
+    fn probe_output(&self) -> String {
+        self.wait_for("the probe to finish", Duration::from_secs(15), || self.stdout_log().contains("END"));
+        self.stdout_log()
+    }
+}
+
+/// `ls` output without `logs`: the daemon creates that directory on the service's
+/// first output line, so whether `ls /` sees it is a race.
+fn without_logs(ls: &str) -> String {
+    ls.split(' ').filter(|e| *e != "logs").collect::<Vec<_>>().join(" ")
+}
+
+/// The result the probe printed for `op` (e.g. "ls /"), panicking with the whole
+/// output when it is missing.
+fn result<'a>(out: &'a str, op: &str) -> &'a str {
+    out.lines()
+        .find_map(|l| l.strip_prefix(op).and_then(|r| r.strip_prefix(" -> ")))
+        .unwrap_or_else(|| panic!("no result for {op:?} in probe output:\n{out}"))
+}
+
+/// No `jail_mounts`: `/` is the working directory plus /dev, /proc and /tmp, and
+/// nothing of the host is visible.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_without_mounts_sees_only_its_working_directory() {
+    let h = Harness::start(
+        Service::jailed_probe(
+            &[
+                "id", "ls:/", "ls:/dev", "ls:/proc", "read:/etc/passwd", "ls:/usr", "ls:/home",
+                "read:/jail_probe", "write:/newfile", "write:/tmp/t", "write:/dev/null", "mkdir:/dev/x",
+                "write:/jail_probe", "echo:END",
+            ],
+            "",
+        )
+        .setup(install_probe),
+    );
+    let out = h.probe_output();
+    let (uid, _) = nobody();
+
+    // Runs as the service user, as PID 2 of its own PID namespace (1 is the jail init).
+    assert!(out.contains(&format!("id uid={uid} gid=")), "{out}");
+    assert!(out.contains(" pid=2"), "{out}");
+    assert_eq!(without_logs(result(&out, "ls /")), "dev jail_probe proc sys tmp", "{out}");
+    assert_eq!(result(&out, "ls /dev"), "fd full null random shm stderr stdin stdout urandom zero");
+    let pids: Vec<&str> = result(&out, "ls /proc").split(' ').filter(|e| e.parse::<u32>().is_ok()).collect();
+    assert_eq!(pids, ["1", "2"], "only the jail's own processes are visible:\n{out}");
+
+    assert_eq!(result(&out, "read /etc/passwd"), "ENOENT");
+    assert_eq!(result(&out, "ls /usr"), "ENOENT");
+    assert_eq!(result(&out, "ls /home"), "ENOENT");
+
+    assert!(result(&out, "read /jail_probe").starts_with("ok "));
+    assert_eq!(result(&out, "write /newfile"), "ok");
+    assert!(h.work().join("newfile").exists(), "/ is the working directory");
+    assert_eq!(result(&out, "write /tmp/t"), "ok");
+    assert_eq!(result(&out, "write /dev/null"), "ok");
+    assert_eq!(result(&out, "mkdir /dev/x"), "EROFS");
+    // Root-owned file in the user's working directory: permissions still apply.
+    assert_eq!(result(&out, "write /jail_probe"), "EACCES");
+}
+
+/// `$essential` plus explicit mounts: exactly those appear; read-only is enforced
+/// (also for a writable-by-permissions directory), `writable: true` allows writes only
+/// where permissions do, and a file can be mounted over a file inside /etc.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_with_essential_and_explicit_mounts_enforces_read_only() {
+    let (uid, gid) = nobody();
+    let mounts = "  jail_mounts:\n    - $essential\n    - {source: %DIR%/ro, target: /ro}\n    \
+                  - {source: %DIR%/rw, target: /data, writable: true}\n    \
+                  - {source: %DIR%/rw_root, target: /locked, writable: true}\n    \
+                  - {source: %DIR%/hosts, target: /etc/hosts}\n";
+    let svc = Service::jailed_probe(
+        &[
+            "ls:/", "read:/etc/passwd", "read:/etc/shadow", "read:/usr/bin/sh", "ls:/lib64", "read:/etc/hosts",
+            "write:/usr/x", "write:/etc/x", "mkdir:/usr/lib/x", "write:/etc/hosts", "write:/bin/x",
+            "read:/ro/hello", "write:/ro/x", "write:/data/x", "write:/locked/x", "write:/newfile",
+            "ls:/home", "ls:/root", "ls:/var", "ls:/run", "ls:/opt", "echo:END",
+        ],
+        mounts,
+    )
+    .setup(move |dir| {
+        install_probe(dir);
+        for d in ["ro", "rw", "rw_root"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(dir.join("ro/hello"), "hello").unwrap();
+        // Writable by the user by permissions -- but mounted read-only.
+        nix::unistd::chown(&dir.join("ro"), Some(uid), Some(gid)).unwrap();
+        nix::unistd::chown(&dir.join("rw"), Some(uid), Some(gid)).unwrap();
+        std::fs::write(dir.join("hosts"), "127.0.0.1 jailed\n").unwrap();
+    });
+    let h = Harness::start(svc);
+    let out = h.probe_output();
+
+    let mut want: Vec<&str> = vec!["data", "dev", "jail_probe", "locked", "proc", "ro", "sys", "tmp"];
+    for p in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/etc"] {
+        if std::fs::symlink_metadata(p).is_ok() {
+            want.push(&p[1..]);
+        }
+    }
+    // systemd-resolved & co.: /etc/resolv.conf links into /run, which $essential mounts.
+    if std::fs::canonicalize("/etc/resolv.conf").is_ok_and(|p| p.starts_with("/run/")) {
+        want.push("run");
+    }
+    want.sort();
+    assert_eq!(without_logs(result(&out, "ls /")), want.join(" "), "{out}");
+
+    // $essential: readable, never writable.
+    assert!(result(&out, "read /etc/passwd").starts_with("ok "));
+    assert_eq!(result(&out, "read /etc/shadow"), "EACCES");
+    assert!(result(&out, "read /usr/bin/sh").starts_with("ok "));
+    assert_ne!(result(&out, "ls /lib64"), "ENOENT", "/lib64 resolves (symlink into the /usr mount)");
+    assert_eq!(result(&out, "write /usr/x"), "EROFS");
+    assert_eq!(result(&out, "write /etc/x"), "EROFS");
+    assert_eq!(result(&out, "mkdir /usr/lib/x"), "EROFS");
+    assert_eq!(result(&out, "write /bin/x"), "EROFS");
+    // A file mounted over /etc/hosts, read-only.
+    assert_eq!(result(&out, "read /etc/hosts"), "ok 17 bytes");
+    assert_eq!(result(&out, "write /etc/hosts"), "EROFS");
+
+    // Explicit read-only mount of a directory the user owns: still read-only.
+    assert_eq!(result(&out, "read /ro/hello"), "ok 5 bytes");
+    assert_eq!(result(&out, "write /ro/x"), "EROFS");
+    // writable: true, and the user owns it.
+    assert_eq!(result(&out, "write /data/x"), "ok");
+    assert!(h.dir.join("rw/x").exists(), "the write lands in the host directory");
+    // writable: true, but root-owned 0755: permissions still say no.
+    assert_eq!(result(&out, "write /locked/x"), "EACCES");
+    assert_eq!(result(&out, "write /newfile"), "ok");
+
+    for p in ["/home", "/root", "/var", "/opt"] {
+        assert_eq!(result(&out, &format!("ls {p}")), "ENOENT", "{p} must not be visible");
+    }
+    // /run only holds the path to the resolver's directory, when the host's
+    // /etc/resolv.conf links into it (systemd-resolved & co.).
+    let resolver = std::fs::canonicalize("/etc/resolv.conf")
+        .ok()
+        .and_then(|p| p.strip_prefix("/run/").ok().and_then(|r| r.iter().next()).map(|c| c.to_string_lossy().into_owned()));
+    assert_eq!(result(&out, "ls /run"), resolver.as_deref().unwrap_or("ENOENT"), "only the resolver directory in /run");
+}
+
+/// A dynamically linked program (the host's /bin/sh) runs with `$essential`.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_with_essential_runs_dynamically_linked_programs() {
+    let mut svc = Service::new("unused").policy("never").setup(install_probe);
+    svc.start_command = Some(r#"["/bin/sh", "-c", "echo shell-ok; id -u; cat /etc/hosts >/dev/null && echo etc-ok; echo END"]"#.into());
+    let svc = svc.process_extra("  user: nobody\n  jail: true\n  jail_mounts: $essential\n");
+    let h = Harness::start(svc);
+    let out = h.probe_output();
+    let (uid, _) = nobody();
+    assert!(out.contains("shell-ok") && out.contains("etc-ok"), "{out}");
+    assert!(out.lines().any(|l| l == uid.to_string()), "{out}");
+}
+
+/// /tmp is `<working_directory>/tmp`, emptied before every start. A `tmp/` the jail did
+/// not create is kept aside, not deleted; a symlink the service left in /tmp is not
+/// followed when the old one is deleted.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_tmp_is_emptied_on_every_start_without_following_symlinks() {
+    let h = Harness::start(
+        Service::jailed_probe(&["ls:/tmp", "write:/tmp/marker", "echo:END"], "").setup(|dir| {
+            install_probe(dir);
+            let v2 = dir.join("victim");
+            std::fs::create_dir_all(&v2).unwrap();
+            std::fs::write(v2.join("keep.txt"), "keep").unwrap();
+            let tmp = dir.join("work/tmp");
+            std::fs::create_dir_all(&tmp).unwrap();
+            std::fs::write(tmp.join("old.txt"), "old").unwrap();
+            std::os::unix::fs::symlink(&v2, tmp.join("link")).unwrap();
+            // As the service would have left them: owned by the service user.
+            let (uid, gid) = nobody();
+            for p in [tmp.clone(), tmp.join("old.txt"), tmp.join("link")] {
+                nix::unistd::fchownat(None, &p, Some(uid), Some(gid), nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW).unwrap();
+            }
+        }),
+    );
+    let out = h.probe_output();
+    assert_eq!(result(&out, "ls /tmp"), "", "{out}");
+    assert_eq!(result(&out, "write /tmp/marker"), "ok");
+    // The tmp/ from before the first jailed start was not the jail's: kept, not deleted.
+    let kept: Vec<_> = std::fs::read_dir(h.work())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("tmp.pm-kept-"))
+        .collect();
+    assert_eq!(kept.len(), 1, "{:?}", std::fs::read_dir(h.work()).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>());
+    assert!(kept[0].path().join("old.txt").exists());
+
+    // Second run: the marker from the first is gone.
+    std::fs::remove_file(h.work().join("logs/stdout.log")).unwrap();
+    h.start_service();
+    let out = h.probe_output();
+    assert_eq!(result(&out, "ls /tmp"), "", "{out}");
+
+    assert!(h.dir.join("victim/keep.txt").exists(), "clearing /tmp followed a symlink");
+    h.wait_for("the old /tmp copies to be deleted", Duration::from_secs(10), || {
+        std::fs::read_dir(h.work()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".pm-tmp-old-"))
+    });
+}
+
+/// A mount point the service replaced with a symlink (here /dev -> a host directory)
+/// is refused; nothing is created in the symlink's target.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_refuses_a_symlinked_mount_point() {
+    let h = Harness::start(Service::jailed_probe(&["echo:END"], "").setup(|dir| {
+        install_probe(dir);
+        let v2 = dir.join("victim");
+        std::fs::create_dir_all(&v2).unwrap();
+        std::os::unix::fs::symlink(&v2, dir.join("work/dev")).unwrap();
+    }));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!h.stdout_log().contains("END"), "the service must not have started");
+    assert!(!h.status().running);
+    assert_eq!(std::fs::read_dir(h.dir.join("victim")).unwrap().count(), 0, "nothing may be created through the symlink");
+    assert!(h.daemon_output().contains("jail"), "{}", h.daemon_output());
+}
+
+/// stop_command runs inside the running jail: same root, same PID namespace, so it
+/// can signal the service by its in-jail PID.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_stop_command_runs_inside_the_running_jail() {
+    let h = Harness::start(
+        Service::jailed_probe(&["echo:END", "sleep:300"], "")
+            .grace_ms(10_000)
+            .process_extra("  stop_command: [\"./jail_probe\", \"id\", \"ls:/\", \"kill:2:15\"]\n")
+            .setup(install_probe),
+    );
+    h.probe_output();
+    let t0 = Instant::now();
+    h.stop();
+    h.wait_for("the jail to empty", Duration::from_secs(8), || h.status().pids.is_empty());
+    assert!(t0.elapsed() < Duration::from_secs(5), "stopped by the grace timeout, not the stop_command");
+
+    let log = std::fs::read_to_string(h.work().join("logs/stop_command_stdout.log")).unwrap_or_default();
+    let (uid, _) = nobody();
+    assert!(log.contains(&format!("id uid={uid}")), "{log}");
+    assert!(result(&log, "ls /").contains("jail_probe"), "{log}");
+    assert_eq!(result(&log, "kill 2 15"), "ok", "{log}");
+}
+
+/// A jailed service is supervised like any other: crashes are restarted.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jailed_service_crash_is_restarted() {
+    let mut svc = Service::jailed_probe(&["append:/starts:x", "exit:7"], "").setup(install_probe);
+    svc.policy = "always";
+    let h = Harness::start(svc);
+    h.wait_for("restarts", Duration::from_secs(15), || h.count_lines("starts") >= 3);
+}
+
+// ---- jails: real workloads -------------------------------------------------------------
+//
+// What a static binary actually needs from the host. Answers for the README table.
+
+/// GET `path` from 127.0.0.1:`port` (the jail shares the host network); returns the
+/// status code and body. The path is sent as is, so `..` reaches the server.
+fn http_local(port: u16, path: &str) -> (u16, String) {
+    use std::io::{Read as _, Write as _};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(s, "GET {path} HTTP/1.0\r\n\r\n").unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let resp = String::from_utf8_lossy(&raw);
+    let code = resp.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let body = resp.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+    (code, body)
+}
+
+impl Harness {
+    /// Wait for the probe's `serve` to print its port.
+    fn served_port(&self) -> u16 {
+        let mut port = 0;
+        self.wait_for("the server to listen", Duration::from_secs(15), || {
+            port = self.stdout_log().lines().find_map(|l| l.strip_prefix("listening ")?.parse().ok()).unwrap_or(0);
+            port != 0
+        });
+        port
+    }
+}
+
+/// A static web/file server needs no mounts: it listens, the host reaches it, and it
+/// serves its own files and a read-only data mount. It is deliberately naive about
+/// `..`, and still nothing of the host leaks -- unless `$essential` puts it there.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_static_file_server_needs_no_mounts_and_leaks_nothing() {
+    let h = Harness::start(
+        Service::jailed_probe(&["serve:/"], "  jail_mounts:\n    - {source: %DIR%/site, target: /site}\n").setup(|dir| {
+            install_probe(dir);
+            std::fs::create_dir_all(dir.join("site")).unwrap();
+            std::fs::write(dir.join("site/index.html"), "<h1>hi</h1>").unwrap();
+        }),
+    );
+    let port = h.served_port();
+    assert_eq!(http_local(port, "/site/index.html"), (200, "<h1>hi</h1>".into()));
+    assert_eq!(http_local(port, "/jail_probe").0, 200, "its own working directory");
+    assert_eq!(http_local(port, "/etc/passwd"), (404, "ENOENT".into()));
+    assert_eq!(http_local(port, "/../../../../etc/passwd"), (404, "ENOENT".into()), "`..` stops at the jail's /");
+    assert_eq!(http_local(port, "/site/../../../etc/shadow"), (404, "ENOENT".into()));
+    drop(h);
+
+    // The same server with $essential: the path-traversal bug now serves host files.
+    let h = Harness::start(Service::jailed_probe(&["serve:/"], "  jail_mounts: $essential\n").setup(install_probe));
+    let port = h.served_port();
+    let (code, body) = http_local(port, "/../../etc/passwd");
+    assert_eq!(code, 200);
+    assert!(body.contains("root:"), "{body}");
+    assert_eq!(http_local(port, "/etc/shadow"), (404, "EACCES".into()), "permissions still apply");
+}
+
+/// Skip (with a note) when the host itself cannot reach www.google.com:80.
+fn internet_ipv4() -> Option<std::net::IpAddr> {
+    use std::net::ToSocketAddrs as _;
+    let addr = ("www.google.com", 80).to_socket_addrs().ok()?.find(|a| a.is_ipv4())?;
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)).ok()?;
+    Some(addr.ip())
+}
+
+/// A static HTTP client: the network works with no mounts (an IP address connects),
+/// but names do not resolve until /etc/resolv.conf is mounted. Needs internet.
+#[test]
+#[ignore = "needs root + cgroup v2 + internet"]
+fn jail_static_web_client_needs_resolv_conf_for_names() {
+    let Some(ip) = internet_ipv4() else {
+        eprintln!("SKIP: the host cannot reach www.google.com:80");
+        return;
+    };
+    let by_ip = format!("http:{ip}:80:/");
+    let ops = ["http:www.google.com:80:/", &by_ip, "http:localhost:9:/", "echo:END"];
+
+    let h = Harness::start(Service::jailed_probe(&ops, "").setup(install_probe));
+    let out = h.probe_output();
+    assert_eq!(result(&out, "http www.google.com:80/"), "EDNS", "{out}");
+    assert_ne!(result(&out, &format!("http {ip}:80/")).parse::<u16>().ok(), None, "the network itself works: {out}");
+    assert_eq!(result(&out, "http localhost:9/"), "EDNS", "without /etc/hosts not even localhost resolves: {out}");
+    drop(h);
+
+    let h = Harness::start(
+        Service::jailed_probe(&ops, "  jail_mounts:\n    - /etc/resolv.conf\n    - /etc/hosts\n").setup(install_probe),
+    );
+    let out = h.probe_output();
+    let code: u16 = result(&out, "http www.google.com:80/").parse().unwrap_or_else(|_| panic!("{out}"));
+    assert!((200..400).contains(&code), "{out}");
+    assert_eq!(result(&out, "http localhost:9/"), "ECONNREFUSED", "localhost resolves now: {out}");
+}
+
+/// HTTPS needs the CA bundle. curl (dynamic, so $essential) succeeds; with /etc/pki
+/// hidden it fails certificate verification. And on EL-style hosts, mounting only
+/// /etc/pki/tls/certs is not enough: its bundle is a symlink into /etc/pki/ca-trust.
+#[test]
+#[ignore = "needs root + cgroup v2 + internet"]
+fn jail_https_client_needs_the_ca_bundle() {
+    if internet_ipv4().is_none() {
+        eprintln!("SKIP: the host cannot reach www.google.com:80");
+        return;
+    }
+    // On systemd-resolved hosts (the Ubuntu CI runner) this also checks that
+    // $essential mounts the /run directory /etc/resolv.conf links into.
+    let curl = |mounts: &str| {
+        let mut svc = Service::new("unused").policy("never").setup(|dir| {
+            install_probe(dir);
+            std::fs::create_dir_all(dir.join("empty")).unwrap();
+        });
+        svc.start_command = Some(
+            r#"["/bin/sh", "-c", "curl -sS -o /dev/null --max-time 15 -w 'code=%{http_code}\\n' https://www.google.com/; echo exit=$?; echo END"]"#.into(),
+        );
+        svc.process_extra(&format!("  user: nobody\n  jail: true\n{mounts}"))
+    };
+
+    let h = Harness::start(curl("  jail_mounts:\n    - $essential\n"));
+    let out = h.probe_output();
+    assert!(out.contains("exit=0") && out.contains("code=200"), "{out}");
+    drop(h);
+
+    let h = Harness::start(curl("  jail_mounts:\n    - $essential\n    - {source: %DIR%/empty, target: /etc/pki}\n    - {source: %DIR%/empty, target: /etc/ssl}\n"));
+    let out = h.probe_output();
+    assert!(!out.contains("exit=0"), "TLS must fail without CA certificates: {out}");
+    drop(h);
+
+    let bundle = Path::new("/etc/pki/tls/certs/ca-bundle.crt");
+    let el_layout = std::fs::read_link(bundle).is_ok_and(|t| t.starts_with("/etc/pki/ca-trust"));
+    if !el_layout {
+        return;
+    }
+    let read = "read:/etc/pki/tls/certs/ca-bundle.crt";
+    let h = Harness::start(Service::jailed_probe(&[read, "echo:END"], "  jail_mounts:\n    - /etc/pki/tls/certs\n").setup(install_probe));
+    assert_eq!(result(&h.probe_output(), "read /etc/pki/tls/certs/ca-bundle.crt"), "ENOENT", "dangling symlink");
+    drop(h);
+    let h = Harness::start(Service::jailed_probe(&[read, "echo:END"], "  jail_mounts:\n    - /etc/pki\n").setup(install_probe));
+    assert!(result(&h.probe_output(), "read /etc/pki/tls/certs/ca-bundle.crt").starts_with("ok "));
+}
+
+// ---- jails: review fixes ---------------------------------------------------------------
+
+/// A descriptor the daemon inherited (here one on the host's `/`, at fd 9) must not
+/// reach the service: through it, `/proc/self/fd/9/etc/shadow` is outside the jail
+/// (cf. runc CVE-2024-21626).
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_does_not_pass_on_descriptors_the_daemon_inherited() {
+    let mut svc = Service::jailed_probe(&["ls:/proc/self/fd", "ls:/proc/self/fd/9/", "echo:END"], "").setup(install_probe);
+    svc.leak_root_fd = Some(9);
+    let h = Harness::start(svc);
+    let daemon_fds = std::fs::read_dir(format!("/proc/{}/fd", h.daemon.as_ref().unwrap().id())).unwrap();
+    assert!(daemon_fds.flatten().any(|e| e.file_name() == "9"), "the test must really leak fd 9 into the daemon");
+    let out = h.probe_output();
+    // 0-2 and the descriptor `ls` itself has open.
+    assert_eq!(result(&out, "ls /proc/self/fd"), "0 1 2 3", "{out}");
+    assert_eq!(result(&out, "ls /proc/self/fd/9/"), "ENOENT", "{out}");
+}
+
+/// Host mount flags survive the read-only remount: a `noexec,ro` source stays both,
+/// even with `writable: true`.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_keeps_the_hosts_mount_flags() {
+    let h = Harness::start(
+        Service::jailed_probe(&["mountopts:/ne", "write:/ne/x", "mountopts:/", "echo:END"], "  jail_mounts:\n    - {source: %DIR%/ne, target: /ne, writable: true}\n")
+            .setup(|dir| {
+                install_probe(dir);
+                let ne = dir.join("ne");
+                std::fs::create_dir_all(&ne).unwrap();
+                let st = Command::new("mount").args(["-t", "tmpfs", "-o", "ro,noexec,size=1m", "tmpfs"]).arg(&ne).status().unwrap();
+                assert!(st.success(), "mount tmpfs");
+            }),
+    );
+    let out = h.probe_output();
+    let _ = Command::new("umount").arg("-l").arg(h.dir.join("ne")).status();
+    let opts: Vec<&str> = result(&out, "mountopts /ne").split(',').collect();
+    assert!(opts.contains(&"ro") && opts.contains(&"noexec") && opts.contains(&"nosuid"), "{out}");
+    assert_eq!(result(&out, "write /ne/x"), "EROFS", "{out}");
+    let root: Vec<&str> = result(&out, "mountopts /").split(',').collect();
+    assert!(root.contains(&"nosuid") && root.contains(&"nodev"), "{out}");
+}
+
+/// A service leaves a very deep tree in /tmp and is restarted: the daemon survives,
+/// the new run gets an empty /tmp, and the old tree is deleted (as the service user).
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_survives_a_deep_tmp_tree() {
+    let h = Harness::start(Service::jailed_probe(&["ls:/tmp", "deep:/tmp/x:10000", "echo:END"], "").setup(install_probe));
+    let out = h.probe_output();
+    assert_eq!(result(&out, "deep /tmp/x"), "ok", "{out}");
+    std::fs::remove_file(h.work().join("logs/stdout.log")).unwrap();
+    h.start_service();
+    let out = h.probe_output();
+    assert_eq!(result(&out, "ls /tmp"), "", "{out}");
+    h.wait_for("the old /tmp to be deleted", Duration::from_secs(60), || {
+        std::fs::read_dir(h.work()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".pm-tmp-old-"))
+    });
+    assert!(h.status().pids.is_empty() || h.status().running, "daemon still answers");
+}
+
+/// The jail has its own IPC namespace (host SysV shared memory, semaphores and POSIX
+/// message queues are out of reach) and UTS namespace; the network is the host's.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_has_its_own_ipc_and_uts_namespaces() {
+    let ops = ["readlink:/proc/self/ns/ipc", "readlink:/proc/self/ns/uts", "readlink:/proc/self/ns/net", "env:HOME", "echo:END"];
+    let h = Harness::start(Service::jailed_probe(&ops, "").setup(install_probe));
+    let out = h.probe_output();
+    let host = |ns: &str| std::fs::read_link(format!("/proc/self/ns/{ns}")).unwrap().display().to_string();
+    assert_ne!(result(&out, "readlink /proc/self/ns/ipc"), host("ipc"), "{out}");
+    assert_ne!(result(&out, "readlink /proc/self/ns/uts"), host("uts"), "{out}");
+    assert_eq!(result(&out, "readlink /proc/self/ns/net"), host("net"), "{out}");
+    // The user's home is not in the jail; HOME is the jail's root.
+    assert_eq!(result(&out, "env HOME"), "/", "{out}");
+}
+
+/// The jail sees its own cgroup, read-only, at /sys/fs/cgroup (so runtimes find their
+/// limits) and nothing above it: its cgroup namespace is rooted at the service's cgroup.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_sees_only_its_own_cgroup_and_its_limits() {
+    let ops = ["cat:/proc/self/cgroup", "cat:/sys/fs/cgroup/pids.max", "write:/sys/fs/cgroup/pids.max", "ls:/sys/fs/cgroup", "mountopts:/sys/fs/cgroup", "echo:END"];
+    let h = Harness::start(Service::jailed_probe(&ops, "").max_pids(77).setup(install_probe));
+    let out = h.probe_output();
+    assert_eq!(result(&out, "cat /proc/self/cgroup"), "0::/", "{out}");
+    assert_eq!(result(&out, "cat /sys/fs/cgroup/pids.max"), "77", "{out}");
+    assert_eq!(result(&out, "write /sys/fs/cgroup/pids.max"), "EROFS", "{out}");
+    assert!(result(&out, "mountopts /sys/fs/cgroup").split(',').any(|o| o == "ro"), "{out}");
+    // Only interface files: no child cgroups, and nothing of the host's tree.
+    let ls = result(&out, "ls /sys/fs/cgroup");
+    assert!(ls.split(' ').all(|e| e.contains('.')), "only the service's own cgroup files: {out}");
+}
+
+/// `process.limits` sets soft and hard limits, above the daemon's own hard limit if need
+/// be (raised while still root), and they hold inside a jail.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn process_limits_apply_in_a_jail() {
+    let h = Harness::start(
+        Service::jailed_probe(&["cat:/proc/self/limits", "echo:END"], "")
+            .process_extra("  limits: {open_files: 1048000, locked_memory: 64MiB}\n")
+            .setup(install_probe),
+    );
+    let out = h.probe_output();
+    let limits = result(&out, "cat /proc/self/limits");
+    let row = |name: &str| {
+        let r = limits.split(" | ").find(|l| l.starts_with(name)).unwrap_or_else(|| panic!("{name}: {out}"));
+        r[name.len()..].split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(row("Max open files"), "1048000 1048000", "{out}");
+    assert_eq!(row("Max locked memory"), "67108864 67108864", "{out}");
+}
+
+/// The jail has a private, writable /dev/shm (POSIX shared memory) while the rest of
+/// /dev stays read-only, and nothing written there reaches the host's /dev/shm.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_has_a_private_dev_shm() {
+    let name = format!("pm-jail-shm-{}", std::process::id());
+    let shm = format!("write:/dev/shm/{name}");
+    let ops = [shm.as_str(), "write:/dev/x", "mode:/dev/shm", "mountopts:/dev/shm", "echo:END"];
+    let h = Harness::start(Service::jailed_probe(&ops, "").setup(install_probe));
+    let out = h.probe_output();
+    assert_eq!(result(&out, &format!("write /dev/shm/{name}")), "ok", "{out}");
+    assert_eq!(result(&out, "write /dev/x"), "EROFS", "{out}");
+    assert_eq!(result(&out, "mode /dev/shm"), "1777 uid=0", "{out}");
+    let opts = result(&out, "mountopts /dev/shm");
+    for o in ["rw", "nosuid", "nodev", "noexec"] {
+        assert!(opts.split(',').any(|x| x == o), "{o} missing: {out}");
+    }
+    assert!(!Path::new("/dev/shm").join(&name).exists(), "leaked to the host's /dev/shm");
+}
+
+/// The jail's /tmp belongs to the service user, mode 0700, and a setgid working
+/// directory (whose new subdirectories inherit setgid) does not stop the start.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_tmp_is_private_to_the_service_user_even_in_a_setgid_workdir() {
+    let ops = ["mode:/tmp", "echo:END"];
+    let h = Harness::start(Service::jailed_probe(&ops, "").setup(|dir| {
+        use std::os::unix::fs::PermissionsExt as _;
+        install_probe(dir);
+        std::fs::set_permissions(dir.join("work"), std::fs::Permissions::from_mode(0o2755)).unwrap();
+    }));
+    let out = h.probe_output();
+    assert_eq!(result(&out, "mode /tmp"), format!("700 uid={}", nobody().0), "{out}");
+}
+
+/// A running jail holds its working directory (so a second jailed service on the same
+/// directory is refused instead of deleting this one's /tmp), and lets go when it stops.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_holds_its_working_directory_while_it_runs() {
+    use std::os::fd::AsRawFd as _;
+    let h = Harness::start(Service::jailed_probe(&["echo:END", "sleep:60"], "").setup(install_probe));
+    h.probe_output();
+    let try_lock = || {
+        let f = std::fs::File::open(h.work()).unwrap();
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    };
+    assert!(!try_lock(), "the running jail must hold the working directory");
+    let _ = rpc::client_call(&h.sock, Request::Stop { name: APP.to_string() });
+    h.wait_for("the jail to stop", Duration::from_secs(20), || h.status().pids.is_empty());
+    assert!(try_lock(), "released once the jail is gone");
+}
+
+/// A free port below 1024 (bound and released by the test, as root).
+fn free_privileged_port() -> u16 {
+    (600..1000)
+        .find(|&p| std::net::TcpListener::bind(("0.0.0.0", p)).is_ok())
+        .expect("a free port below 1024")
+}
+
+/// `net_bind_service: true` lets a jailed non-root service bind a port below 1024
+/// (file capabilities cannot: `no_new_privs`), with that one capability and nothing
+/// else; without it the bind is refused.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_net_bind_service_allows_privileged_ports_and_nothing_else() {
+    let port = free_privileged_port();
+    let bind = format!("bind:{port}");
+    let ops = [bind.as_str(), "caps", "echo:END"];
+    {
+        let h = Harness::start(
+            Service::jailed_probe(&ops, "").process_extra("  net_bind_service: true\n").setup(install_probe),
+        );
+        let out = h.probe_output();
+        assert_eq!(result(&out, &format!("bind {port}")), "ok", "{out}");
+        assert_eq!(
+            result(&out, "caps"),
+            "prm=0000000000000400 eff=0000000000000400 amb=0000000000000400",
+            "{out}"
+        );
+    }
+    let h = Harness::start(Service::jailed_probe(&ops, "").setup(install_probe));
+    let out = h.probe_output();
+    assert_eq!(result(&out, &format!("bind {port}")), "EACCES", "{out}");
+    assert_eq!(result(&out, "caps"), "prm=0000000000000000 eff=0000000000000000 amb=0000000000000000", "{out}");
+}
+
+/// A service that SIGSTOPs everything it can reach (including the stop_command, which
+/// joins its jail) must still be stopped by the deadline.
+///
+/// Note: the narrow window this guards in particular -- the stop_command process frozen
+/// between its switch to the service user and exec, when `spawn()` itself blocks and
+/// only the deadline watchdog in `run_stop_command_in_context` gets it out -- is a few
+/// syscalls wide; this test does not reliably hit it, and passes without the watchdog.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn stop_finishes_even_if_the_service_freezes_the_stop_command() {
+    let h = Harness::start(
+        Service::jailed_probe(&["echo:END", "stopall"], "")
+            .grace_ms(2_000)
+            .process_extra("  stop_command: [\"./jail_probe\", \"echo:stop\"]\n")
+            .setup(install_probe),
+    );
+    h.probe_output();
+    let t0 = Instant::now();
+    let sock = h.sock.clone();
+    let stopper = std::thread::spawn(move || rpc::client_call(&sock, Request::Stop { name: APP.to_string() }));
+    h.wait_for("the jail to empty", Duration::from_secs(20), || h.status().pids.is_empty());
+    assert!(t0.elapsed() < Duration::from_secs(15), "took {:?}", t0.elapsed());
+    let _ = stopper.join();
 }
