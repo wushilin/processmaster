@@ -1807,6 +1807,20 @@ process:
     }
 
     #[test]
+    fn process_limits_are_refused_for_container_services() {
+        // Under container: it is not a known key; with process: next to container:, the
+        // definition is refused as a whole.
+        for y in [
+            "application: web\ncontainer: {image: x, limits: {open_files: 1024}}\n",
+            "application: web\ncontainer: {image: x}\nprocess: {start_command: [./x], limits: {open_files: 1024}}\n",
+        ] {
+            let err = parse_auto(y).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("limits") || msg.contains("cannot both be set"), "{y}: {msg}");
+        }
+    }
+
+    #[test]
     fn net_bind_service_needs_a_non_root_user() {
         let base = "application: web\nprocess:\n  start_command: [./srv]\n  net_bind_service: true\n";
         for user in ["", "  user: root\n", "  user: '0'\n"] {
