@@ -365,6 +365,12 @@ process:
   #   - name: FOO
   #     value: bar
 
+  # Optional per-process limits (any non-container service, jailed or not).
+  # See "File and memory-lock limits" below.
+  # limits:
+  #   open_files: 65536          # RLIMIT_NOFILE
+  #   locked_memory: 64MiB       # RLIMIT_MEMLOCK, or "unlimited"
+
 logs:
   # Where processmaster writes captured stdout/stderr.
   # Absolute paths are allowed; relative paths are resolved under process.working_directory.
@@ -549,7 +555,9 @@ A processmaster jail adds:
   exception you can opt into is binding ports below 1024 (`net_bind_service: true`).
 - **A private `/tmp`** wiped before every start, a minimal read-only `/dev`, and a
   private `/dev/shm`.
-- **The same supervision as every service**: cgroup limits, deterministic stop (the whole
+- **The same supervision as every service**: cgroup limits, `process.limits`
+  ([file and memory-lock limits](#file-and-memory-lock-limits-processlimits), which a
+  jailed service could not raise itself), deterministic stop (the whole
   jail is killed), logs, restarts, cron and `stop_command` (which runs inside the jail).
 
 The network is **shared with the host** on purpose: a jailed web server listens on the
