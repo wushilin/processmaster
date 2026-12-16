@@ -201,6 +201,11 @@ fn main() {
                 }
                 Err(e) => format!("mode {rest} -> {}", errno_name(&e)),
             },
+            "cat" => match std::fs::read_to_string(rest) {
+                Ok(t) => format!("cat {rest} -> {}", t.trim().replace('\n', " | ")),
+                Err(e) => format!("cat {rest} -> {}", errno_name(&e)),
+            },
+            "env" => format!("env {rest} -> {}", std::env::var(rest).unwrap_or_else(|_| "unset".into())),
             "caps" => {
                 let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
                 let f = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)).map(str::trim).unwrap_or("?").to_string();

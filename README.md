@@ -21,7 +21,7 @@ It runs on ubuntu 22, ubuntu 24, redhat 8 and any cgroup v2 supported platform.
 - Auto restart failed daemons. Subject to a tolerance (Max of X failure in Y minutes, if exceeded, service marked as failed and won't restart again but you can set X to a huge number to keep restarting, if you like)
 - Supports background task. Foreground background, forking, do whatever you want! thanks to cgroup API, we know how to stop it, we know what is running under your service!
 - Runs container images too (podman), with the same cgroup limits, deterministic stop, logging, restart and cron as any other service
-- **Jailed services (chroot-like, but stronger)**: `jail: true` runs a service with its working directory as `/`, in its own mount, PID, IPC and UTS namespaces. It sees only what you mount in (read-only by default), its own processes, a minimal `/dev` (with a private `/dev/shm`) and a private `/tmp` wiped on every start, and runs as a non-root user with `no_new_privs`. No image, no container runtime: ideal for web servers and other network-facing services. See [Jails](#jails-processjail)
+- **Jailed services (chroot-like, but stronger)**: `jail: true` runs a service with its working directory as `/`, in its own mount, PID, IPC, UTS and cgroup namespaces. It sees only what you mount in (read-only by default), its own processes and cgroup limits, a minimal `/dev` (with a private `/dev/shm`) and a private `/tmp` wiped on every start, and runs as a non-root user with `no_new_privs`. No image, no container runtime: ideal for web servers and other network-facing services. See [Jails](#jails-processjail) and [what ~100 popular services need in a jail](docs/jail-compatibility.md)
 - **Ports below 1024 without root**: `net_bind_service: true` gives a non-root service exactly `CAP_NET_BIND_SERVICE` and nothing else, jailed or not. No `setcap` on the binary needed. See [Ports below 1024](#ports-below-1024-processnet_bind_service)
 - Modern, well maintained
 
@@ -519,9 +519,11 @@ A processmaster jail adds:
 - **Its own mount namespace with `pivot_root`**: the host filesystem is gone, not just
   hidden; only the `jail_mounts` you list are there, read-only unless you say otherwise,
   and always `nosuid`/`nodev`.
-- **Its own PID, IPC and UTS namespaces**: the service sees only its own processes (in its
-  own `/proc`), cannot signal or ptrace anything on the host, and gets its own copy of the
-  hostname and its own System V IPC.
+- **Its own PID, IPC, UTS and cgroup namespaces**: the service sees only its own processes
+  (in its own `/proc`), cannot signal or ptrace anything on the host, and gets its own
+  copy of the hostname and its own System V IPC. Its own cgroup is visible read-only at
+  `/sys/fs/cgroup`, so runtimes that size themselves from cgroup limits (JVM, .NET,
+  Go's `GOMAXPROCS`) see `max_memory`/`max_cpu` instead of the whole host.
 - **Never root**: a non-root `user` is required, all capabilities are dropped and
   `no_new_privs` is set, so setuid binaries and file capabilities do nothing. The only
   exception you can opt into is binding ports below 1024 (`net_bind_service: true`).
@@ -541,11 +543,13 @@ process:
   start_command: ["/usr/bin/caddy", "run", "--config", "/Caddyfile"]
   jail: true
   net_bind_service: true                # listen on 80 and 443 as user caddy
-  environment:
-    HOME: /                             # caddy keeps certificates under $HOME/.local/share
   jail_mounts:
     - $essential                        # /usr /bin /lib ... /etc, read-only
 ```
+
+How nginx, Apache, Tomcat, PostgreSQL, Redis, Kafka, BIND, Grafana and about 90 other
+popular services fare in a jail, and what to change for each:
+[docs/jail-compatibility.md](docs/jail-compatibility.md).
 
 If the web server is compromised, the attacker is a non-root user who sees `/srv/caddy`,
 read-only system files, and nothing else: no other services' files, no host `/home`,
@@ -574,7 +578,12 @@ What the service sees:
 | `/dev` | `null`, `zero`, `full`, `random`, `urandom` and the `fd`/`stdin`/`stdout`/`stderr` links, read-only |
 | `/dev/shm` | Its own empty tmpfs (mode 1777, `nosuid,nodev,noexec`) for POSIX shared memory and semaphores; what is stored there counts against the service's memory (`max_memory`) |
 | `/tmp` | `<working_directory>/tmp`, **emptied before every start** (a `tmp/` that was there before the first jailed start is kept aside as `tmp.pm-kept-<number>`, never deleted) |
-| Anything else (`/home`, `/root`, `/var`, `/run`, other services) | Not there |
+| `/sys/fs/cgroup` | The service's own cgroup (its limits, usage and statistics), read-only. Nothing above it, and nothing else of `/sys` |
+| Anything else (`/home`, `/root`, `/var`, `/run`, the rest of `/sys`, other services) | Not there |
+
+`HOME` is `/` in a jail (the user's home directory is not there), so programs that keep
+state under `~` (certificates, caches, keys) write it into the working directory. Set
+`HOME` in `environment:` to change it.
 
 `jail_mounts` entries:
 
@@ -611,9 +620,10 @@ Not covered, mount them yourself if a program needs them:
   (snap packages need snapd and do not run in a jail) and `/nix` (NixOS: programs live in
   `/nix/store`; mount it).
 - `/var` (`/var/lib/...`, `/var/cache`, `/var/log`), `/run` (other than the resolver
-  directory) and `/sys`. Programs that read their CPU or memory limits from `/sys/fs/cgroup`
-  (JVM, .NET, Go's `GOMAXPROCS` tuners) fall back to the host's CPU count; set the limits
-  yourself (e.g. `-XX:ActiveProcessorCount`, `-Xmx`).
+  directory) and `/sys` other than `/sys/fs/cgroup` (no hardware, NUMA, block-device or
+  transparent-hugepage information). Runtimes that do not read cgroup limits (Python's
+  `os.cpu_count()`, some database cache defaults) still see the host's CPUs and RAM: set
+  their sizes yourself.
 - Users from LDAP/AD (SSSD, winbind) or `systemd-homed`: their lookups go through sockets
   under `/var/lib/sss` or `/run`, so `getpwuid` finds nothing. The service still runs as
   the configured uid; only programs that look up their own user name fail. Local users in
@@ -625,7 +635,7 @@ Jails need Linux 5.8 or later (`openat2`, `setns` on a pidfd); on an older kerne
 Rules, checked when the definition loads (`pmctl update`):
 
 - `user` is required and must not be `root`/`0`; `jail_mounts` requires `jail: true`.
-- Paths are absolute, without `.`/`..`; the target cannot be `/` or under `/proc`, `/dev`, `/tmp`.
+- Paths are absolute, without `.`/`..`; the target cannot be `/` or under `/proc`, `/dev`, `/tmp`, `/sys`.
 - Sources cannot be `/`, `/run` (`/var/run`), or anything under `/proc`, `/sys`, `/dev`.
 - Unknown `$aliases`, missing sources of explicit entries and duplicate targets are errors.
 

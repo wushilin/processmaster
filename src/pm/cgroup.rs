@@ -826,6 +826,13 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
     apply_resources(&p.cgroup_dir, &p.resources)?;
     let attach_cgroup_dir = p.cgroup_dir.join(&p.leaf);
     ensure_dir(&attach_cgroup_dir)?;
+    if p.jail.is_some() {
+        // A jail sees only its own cgroup (the leaf, see crate::pm::jail): repeat the
+        // limits there so runtimes in it can read them. Equivalent, since every process
+        // of the service is in the leaf. Best effort: without the controllers enabled
+        // for the leaf the files are missing, and the limits still apply from above.
+        let _ = apply_resources(&attach_cgroup_dir, &p.resources);
+    }
 
     // Identity used for the minimal environment below. With no user configured the
     // service runs as the daemon's own identity (root).
@@ -855,6 +862,12 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
         for (k, v) in default_service_environment(&service_user) {
             cmd.env(k, v);
         }
+    }
+    if p.jail.is_some() {
+        // The user's home is not in the jail: point HOME at the jail's root (the working
+        // directory), where programs that keep state under ~ (caches, certificates,
+        // keys) can write. An explicit `environment:` HOME still wins.
+        cmd.env("HOME", "/");
     }
     for (k, v) in &p.environment {
         cmd.env(k, v);

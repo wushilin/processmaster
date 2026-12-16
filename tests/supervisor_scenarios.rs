@@ -738,7 +738,7 @@ fn jail_without_mounts_sees_only_its_working_directory() {
     // Runs as the service user, as PID 2 of its own PID namespace (1 is the jail init).
     assert!(out.contains(&format!("id uid={uid} gid=")), "{out}");
     assert!(out.contains(" pid=2"), "{out}");
-    assert_eq!(without_logs(result(&out, "ls /")), "dev jail_probe proc tmp", "{out}");
+    assert_eq!(without_logs(result(&out, "ls /")), "dev jail_probe proc sys tmp", "{out}");
     assert_eq!(result(&out, "ls /dev"), "fd full null random shm stderr stdin stdout urandom zero");
     let pids: Vec<&str> = result(&out, "ls /proc").split(' ').filter(|e| e.parse::<u32>().is_ok()).collect();
     assert_eq!(pids, ["1", "2"], "only the jail's own processes are visible:\n{out}");
@@ -791,7 +791,7 @@ fn jail_with_essential_and_explicit_mounts_enforces_read_only() {
     let h = Harness::start(svc);
     let out = h.probe_output();
 
-    let mut want: Vec<&str> = vec!["data", "dev", "jail_probe", "locked", "proc", "ro", "tmp"];
+    let mut want: Vec<&str> = vec!["data", "dev", "jail_probe", "locked", "proc", "ro", "sys", "tmp"];
     for p in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/etc"] {
         if std::fs::symlink_metadata(p).is_ok() {
             want.push(&p[1..]);
@@ -1159,13 +1159,32 @@ fn jail_survives_a_deep_tmp_tree() {
 #[test]
 #[ignore = "needs root + cgroup v2"]
 fn jail_has_its_own_ipc_and_uts_namespaces() {
-    let ops = ["readlink:/proc/self/ns/ipc", "readlink:/proc/self/ns/uts", "readlink:/proc/self/ns/net", "echo:END"];
+    let ops = ["readlink:/proc/self/ns/ipc", "readlink:/proc/self/ns/uts", "readlink:/proc/self/ns/net", "env:HOME", "echo:END"];
     let h = Harness::start(Service::jailed_probe(&ops, "").setup(install_probe));
     let out = h.probe_output();
     let host = |ns: &str| std::fs::read_link(format!("/proc/self/ns/{ns}")).unwrap().display().to_string();
     assert_ne!(result(&out, "readlink /proc/self/ns/ipc"), host("ipc"), "{out}");
     assert_ne!(result(&out, "readlink /proc/self/ns/uts"), host("uts"), "{out}");
     assert_eq!(result(&out, "readlink /proc/self/ns/net"), host("net"), "{out}");
+    // The user's home is not in the jail; HOME is the jail's root.
+    assert_eq!(result(&out, "env HOME"), "/", "{out}");
+}
+
+/// The jail sees its own cgroup, read-only, at /sys/fs/cgroup (so runtimes find their
+/// limits) and nothing above it: its cgroup namespace is rooted at the service's cgroup.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn jail_sees_only_its_own_cgroup_and_its_limits() {
+    let ops = ["cat:/proc/self/cgroup", "cat:/sys/fs/cgroup/pids.max", "write:/sys/fs/cgroup/pids.max", "ls:/sys/fs/cgroup", "mountopts:/sys/fs/cgroup", "echo:END"];
+    let h = Harness::start(Service::jailed_probe(&ops, "").max_pids(77).setup(install_probe));
+    let out = h.probe_output();
+    assert_eq!(result(&out, "cat /proc/self/cgroup"), "0::/", "{out}");
+    assert_eq!(result(&out, "cat /sys/fs/cgroup/pids.max"), "77", "{out}");
+    assert_eq!(result(&out, "write /sys/fs/cgroup/pids.max"), "EROFS", "{out}");
+    assert!(result(&out, "mountopts /sys/fs/cgroup").split(',').any(|o| o == "ro"), "{out}");
+    // Only interface files: no child cgroups, and nothing of the host's tree.
+    let ls = result(&out, "ls /sys/fs/cgroup");
+    assert!(ls.split(' ').all(|e| e.contains('.')), "only the service's own cgroup files: {out}");
 }
 
 /// The jail has a private, writable /dev/shm (POSIX shared memory) while the rest of

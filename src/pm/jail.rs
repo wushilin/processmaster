@@ -40,7 +40,7 @@ use crate::pm::safefs;
 pub const ESSENTIAL: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/etc"];
 
 /// Targets the jail manages itself; `jail_mounts` may not use them.
-const RESERVED: &[&str] = &["/proc", "/dev", "/tmp"];
+const RESERVED: &[&str] = &["/proc", "/dev", "/tmp", "/sys"];
 
 /// Prefix of the renamed-away `/tmp` of a previous run, deleted in the background.
 const OLD_TMP_PREFIX: &str = ".pm-tmp-old-";
@@ -439,7 +439,7 @@ pub(crate) fn prepare(workdir: &Path, spec: &JailSpec, owner: (u32, u32)) -> any
         }
     }
 
-    for d in ["proc", "dev"] {
+    for d in ["proc", "dev", "sys/fs/cgroup"] {
         make_mount_point(&wd, Path::new(d), true, false).with_context(|| format!("jail: mount point /{d}"))?;
     }
     notes.extend(reset_tmp(workdir, &wd, owner).context("jail: reset /tmp")?);
@@ -1136,8 +1136,11 @@ impl ChildPlan {
     unsafe fn enter(&self) -> io::Result<()> {
         unsafe {
             // Mounts, PIDs, SysV/POSIX IPC (host shared memory, semaphores and message
-            // queues), hostname. Not the network: that stays the host's.
-            chk(libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS))?;
+            // queues), hostname, and the cgroup view (rooted at the service's cgroup,
+            // which this process already joined). Not the network: that stays the host's.
+            chk(libc::unshare(
+                libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS | libc::CLONE_NEWCGROUP,
+            ))?;
             let pid = libc::fork();
             if pid < 0 {
                 return Err(err());
@@ -1220,6 +1223,21 @@ impl ChildPlan {
             chk(r)?;
 
             self.setup_dev(wd)?;
+
+            // The service's own cgroup, read-only, at /sys/fs/cgroup: runtimes (JVM, .NET,
+            // Go, Node, databases) read their memory and CPU limits there. Mounted from
+            // inside the cgroup namespace, it shows nothing above the service's cgroup.
+            let t = open_beneath(wd, c"sys/fs/cgroup".as_ptr(), true)?;
+            let p = FdPath::new(t);
+            let r = libc::mount(
+                c"cgroup2".as_ptr(),
+                p.ptr(),
+                c"cgroup2".as_ptr(),
+                libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                std::ptr::null(),
+            );
+            libc::close(t);
+            chk(r)?;
 
             chk(libc::fchdir(wd))?;
             libc::close(wd);
@@ -1435,7 +1453,7 @@ impl EnterPlan {
         unsafe {
             chk(libc::setns(
                 self.pidfd.as_raw_fd(),
-                libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS,
+                libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS | libc::CLONE_NEWCGROUP,
             ))?;
             chk(libc::fchdir(self.root.as_raw_fd()))?;
             chk(libc::chroot(c".".as_ptr()))?;
@@ -1561,6 +1579,7 @@ mod tests {
             ("[{source: /usr, target: /}]", "working directory itself"),
             ("[/proc]", "managed by the jail"),
             ("[{source: /usr, target: /tmp/x}]", "managed by the jail"),
+            ("[{source: /usr, target: /sys/fs/cgroup}]", "managed by the jail"),
             ("[/definitely/not/here]", "does not exist"),
             ("[/usr, /usr]", "listed twice"),
         ] {
