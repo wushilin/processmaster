@@ -1187,6 +1187,26 @@ fn jail_sees_only_its_own_cgroup_and_its_limits() {
     assert!(ls.split(' ').all(|e| e.contains('.')), "only the service's own cgroup files: {out}");
 }
 
+/// `process.limits` sets soft and hard limits, above the daemon's own hard limit if need
+/// be (raised while still root), and they hold inside a jail.
+#[test]
+#[ignore = "needs root + cgroup v2"]
+fn process_limits_apply_in_a_jail() {
+    let h = Harness::start(
+        Service::jailed_probe(&["cat:/proc/self/limits", "echo:END"], "")
+            .process_extra("  limits: {open_files: 1048000, locked_memory: 64MiB}\n")
+            .setup(install_probe),
+    );
+    let out = h.probe_output();
+    let limits = result(&out, "cat /proc/self/limits");
+    let row = |name: &str| {
+        let r = limits.split(" | ").find(|l| l.starts_with(name)).unwrap_or_else(|| panic!("{name}: {out}"));
+        r[name.len()..].split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(row("Max open files"), "1048000 1048000", "{out}");
+    assert_eq!(row("Max locked memory"), "67108864 67108864", "{out}");
+}
+
 /// The jail has a private, writable /dev/shm (POSIX shared memory) while the rest of
 /// /dev stays read-only, and nothing written there reaches the host's /dev/shm.
 #[test]

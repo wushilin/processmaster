@@ -371,6 +371,7 @@ pub(super) fn build_auto_service_def(
         container: None,
         jail: None,
         net_bind_service: false,
+        limits: Default::default(),
         source_file: Some(source_file),
         source_mtime_ms,
     })

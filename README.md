@@ -479,6 +479,26 @@ Environment values support indirections for secrets/config blobs:
 - `@base64://...`
 - `@hex://...`
 
+### File and memory-lock limits (`process.limits`)
+
+```yaml
+process:
+  limits:
+    open_files: 65536          # RLIMIT_NOFILE: open files and sockets
+    locked_memory: unlimited   # RLIMIT_MEMLOCK: a size (64MiB) or unlimited
+```
+
+Both soft and hard limits are set to the value, in every process of the service
+(`start_command`, `stop_command`, scheduled runs), before the switch to `user`: so they can
+exceed processmaster's own limits, which a service could not do itself (raising a hard
+limit needs `CAP_SYS_RESOURCE`). Without `limits`, a service inherits processmaster's (under
+systemd, the unit's `LimitNOFILE`, soft 1024 by default) and can raise its soft limit up to
+that hard limit. `open_files` cannot exceed the kernel's `fs.nr_open` (the start fails).
+Locked memory counts against `max_memory`. Typical users: nginx `worker_rlimit_nofile`,
+HAProxy, Elasticsearch, Kafka and databases (`open_files`); Vault, Elasticsearch
+`bootstrap.memory_lock`, memcached `-k` (`locked_memory`, no capability needed). Not for
+container services (use podman's own options there).
+
 ### Ports below 1024 (`process.net_bind_service`)
 
 ```yaml

@@ -568,6 +568,8 @@ pub(crate) struct LaunchParams {
     /// Keep `CAP_NET_BIND_SERVICE` through the switch to `user` and pass it on through
     /// exec as an ambient capability.
     pub(crate) net_bind_service: bool,
+    /// setrlimit (soft = hard) before dropping privileges.
+    pub(crate) limits: crate::pm::app::ProcessLimits,
 }
 
 impl LaunchParams {
@@ -585,6 +587,7 @@ impl LaunchParams {
             leaf: "run".to_string(),
             jail: None,
             net_bind_service: false,
+            limits: Default::default(),
         }
     }
 }
@@ -895,6 +898,7 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
     }
     let jail = p.jail.clone();
     let net_bind_service = p.net_bind_service;
+    let limits = p.limits;
     if net_bind_service {
         anyhow::ensure!(nix::unistd::geteuid().is_root(), "net_bind_service needs processmaster to run as root");
         anyhow::ensure!(
@@ -934,6 +938,11 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
             let mut f = std::fs::OpenOptions::new().write(true).open(&cgroup_procs)?;
             f.write_all(b"0\n")?;
             drop(f);
+
+            // While still root: raising a hard limit needs CAP_SYS_RESOURCE, which the
+            // service will not have (and in a jail could never get).
+            set_limit(libc::RLIMIT_NOFILE, limits.open_files)?;
+            set_limit(libc::RLIMIT_MEMLOCK, limits.locked_memory)?;
 
             // Returns only in the process that execs the service, inside the jail.
             if let Some(j) = jail.as_deref() {
@@ -1002,6 +1011,23 @@ pub(crate) fn build_command(p: &LaunchParams) -> anyhow::Result<Command> {
     }
 
     Ok(cmd)
+}
+
+/// setrlimit(resource, value) for soft and hard; `u64::MAX` is unlimited.
+#[cfg(target_env = "gnu")]
+type RlimitResource = libc::__rlimit_resource_t;
+#[cfg(not(target_env = "gnu"))]
+type RlimitResource = libc::c_int;
+
+fn set_limit(resource: RlimitResource, value: Option<u64>) -> std::io::Result<()> {
+    let Some(v) = value else { return Ok(()) };
+    let v = if v == u64::MAX { libc::RLIM_INFINITY } else { v as libc::rlim_t };
+    let lim = libc::rlimit { rlim_cur: v, rlim_max: v };
+    // SAFETY: valid pointer to a local; async-signal-safe.
+    if unsafe { libc::setrlimit(resource, &lim) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 const CAP_NET_BIND_SERVICE: u32 = 10;

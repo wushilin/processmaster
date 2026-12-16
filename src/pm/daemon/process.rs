@@ -714,6 +714,7 @@ pub(super) fn build_launch_params_for_app(
     }
 
     lp.inherit_environment = def.inherit_environment;
+    lp.limits = def.limits;
 
     // Resources (best-effort).
     lp.resources = resources_for_app(def)?;

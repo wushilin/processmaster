@@ -360,6 +360,10 @@ pub struct AppDefinition {
     #[serde(default)]
     pub net_bind_service: bool,
 
+    /// `process.limits`: per-process resource limits (setrlimit), soft = hard.
+    #[serde(default)]
+    pub limits: ProcessLimits,
+
     #[serde(skip)]
     pub source_file: Option<PathBuf>,
 
@@ -659,6 +663,52 @@ pub(crate) struct ProcessSection {
     /// See `AppDefinition::net_bind_service`.
     #[serde(default)]
     net_bind_service: bool,
+    /// See `AppDefinition::limits`.
+    #[serde(default)]
+    limits: Option<ProcessLimitsYaml>,
+}
+
+/// `process.limits` as written.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessLimitsYaml {
+    /// RLIMIT_NOFILE: open files and sockets.
+    #[serde(default)]
+    open_files: Option<u64>,
+    /// RLIMIT_MEMLOCK: a size ("64MiB") or "unlimited".
+    #[serde(default)]
+    locked_memory: Option<String>,
+}
+
+/// Resource limits a service's processes start with (soft and hard both set).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessLimits {
+    pub open_files: Option<u64>,
+    /// Bytes; `u64::MAX` is unlimited.
+    pub locked_memory: Option<u64>,
+}
+
+/// The kernel's ceiling for RLIMIT_NOFILE (`fs.nr_open` cannot go higher).
+const MAX_OPEN_FILES: u64 = 1_073_741_816;
+
+impl ProcessLimitsYaml {
+    fn lower(self, application: &str) -> anyhow::Result<ProcessLimits> {
+        if let Some(n) = self.open_files {
+            anyhow::ensure!(
+                (1..=MAX_OPEN_FILES).contains(&n),
+                "service {application}: process.limits.open_files must be between 1 and {MAX_OPEN_FILES}"
+            );
+        }
+        let locked_memory = match self.locked_memory.as_deref().map(str::trim) {
+            None => None,
+            Some(v) if v.eq_ignore_ascii_case("unlimited") => Some(u64::MAX),
+            Some(v) => Some(
+                crate::pm::daemon::parse_size_spec_bytes(v)
+                    .map_err(|e| anyhow::anyhow!("service {application}: process.limits.locked_memory: {e}"))?,
+            ),
+        };
+        Ok(ProcessLimits { open_files: self.open_files, locked_memory })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1204,6 +1254,16 @@ impl AppConfigFile {
                 "service {application}: process.net_bind_service needs a non-root process.user (root can bind any port already)"
             );
         }
+        let limits = match process.limits {
+            Some(l) => {
+                anyhow::ensure!(
+                    container.is_none(),
+                    "service {application}: process.limits does not apply to container services"
+                );
+                l.lower(&application)?
+            }
+            None => ProcessLimits::default(),
+        };
         if let Some(g) = process.stop_grace_period_ms {
             anyhow::ensure!(
                 g <= MAX_DURATION_MS,
@@ -1251,6 +1311,7 @@ impl AppConfigFile {
             container,
             jail,
             net_bind_service: process.net_bind_service,
+            limits,
             source_file,
             source_mtime_ms: None,
         })
@@ -1724,6 +1785,25 @@ process:
         let err = parse_auto(y).unwrap_err();
         assert!(format!("{err:#}").contains("net_bind_service"), "{err:#}");
         assert!(parse_auto(&y.replace("  jail: true\n", "")).is_ok());
+    }
+
+    #[test]
+    fn process_limits_parse_and_validate() {
+        let base = "application: web\nprocess:\n  start_command: [./srv]\n";
+        let d = parse_auto(&format!("{base}  limits: {{open_files: 65536, locked_memory: 64MiB}}\n")).unwrap();
+        assert_eq!(d.limits, ProcessLimits { open_files: Some(65536), locked_memory: Some(64 << 20) });
+        let d = parse_auto(&format!("{base}  limits: {{locked_memory: unlimited}}\n")).unwrap();
+        assert_eq!(d.limits, ProcessLimits { open_files: None, locked_memory: Some(u64::MAX) });
+        assert_eq!(parse_auto(base).unwrap().limits, ProcessLimits::default());
+        for (bad, needle) in [
+            ("{open_files: 0}", "open_files"),
+            ("{open_files: 2000000000}", "open_files"),
+            ("{locked_memory: lots}", "locked_memory"),
+            ("{max_procs: 5}", "unknown field"),
+        ] {
+            let err = parse_auto(&format!("{base}  limits: {bad}\n")).unwrap_err();
+            assert!(format!("{err:#}").contains(needle), "{bad}: {err:#}");
+        }
     }
 
     #[test]
