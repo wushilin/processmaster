@@ -536,7 +536,8 @@ refused with a message saying so.
 
 A jailed service sees its **working directory as `/`** and nothing of the host except what
 you mount in. It is a lightweight alternative to a container: no image, no runtime, the
-same supervision as any service.
+same supervision as any service. Available since 0.8.0, and opt-in: services without
+`jail: true` are unaffected.
 
 Think of it as a `chroot` done properly. A plain chroot only changes the root directory: the
 process still sees every other process, can talk to them, and a root process can break out.
@@ -671,7 +672,8 @@ Checked again at every start (a failed check refuses the start):
 
 - The working directory cannot be `/`, `/proc`, `/sys`, `/dev`, `/run`, or a top-level host
   directory (`/usr`, `/etc`, `/var`, `/home`, `/opt`, `/srv`, `/tmp`, `/var/tmp`, ...): the
-  start moves the directory's `tmp/` away and deletes it, and creates `proc/` and `dev/` in it.
+  start moves the directory's `tmp/` away and deletes it, and creates `proc/`, `dev/` and
+  `sys/fs/cgroup/` in it.
 - A source cannot be one of those (compared by inode, so a symlink or bind mount to them
   is caught too), a kernel filesystem (proc, sysfs, cgroup, ...), or a directory that
   contains the working directory (`/srv` for a jail in `/srv/myapp` would expose the jail
@@ -688,7 +690,7 @@ Checked again at every start (a failed check refuses the start):
 How it works, and what it guarantees:
 
 - The daemon prepares the working directory as root: it creates the mount points (empty
-  directories such as `usr/`, `etc/`, `proc/`, `dev/`) and the `$essential` symlinks in it,
+  directories such as `usr/`, `etc/`, `proc/`, `dev/`, `sys/fs/cgroup/`) and the `$essential` symlinks in it,
   and moves the old `tmp/` away. Nothing there follows a symlink: a mount point the service
   replaced with a symlink makes the start fail instead. The daemon never reads a whole
   directory the service controls into memory (however many entries it has).
@@ -720,7 +722,7 @@ How it works, and what it guarantees:
   runs at the lowest CPU and I/O priority (`nice 19`, idle I/O class) with 512 MiB of
   address space. A directory with so many entries that `rm` needs more fails and is logged
   like an undeletable copy.
-- The launcher enters private mount, PID, IPC and UTS namespaces, bind-mounts
+- The launcher enters private mount, PID, IPC, UTS and cgroup namespaces, bind-mounts
   everything (`nosuid`, `nodev`, read-only unless `writable`; flags the host mount already
   has, such as `ro` or `noexec`, are kept, so `writable: true` cannot make a read-only host
   mount writable), and `pivot_root`s into the
@@ -791,8 +793,9 @@ Security notes:
   confusing. A root-owned working directory with writable subdirectories (`data/`, `logs/`)
   avoids it.
 - **What the jail can see of the host.** `/proc` is the jail's, but `/proc/self/mountinfo`
-  shows the host paths of the mounts, `/proc/self/cgroup` the service's cgroup, and
-  `/proc/1/cmdline` the daemon's command line (the jail's init is a fork of it).
+  shows the host paths of the mounts, and `/proc/1/cmdline` the daemon's command line (the
+  jail's init is a fork of it). `/proc/self/cgroup` shows only `/`: the service's place in
+  the host's cgroup tree is hidden.
 - **Kernel bugs are not covered.** A kernel privilege escalation reachable by any user
   (Dirty COW CVE-2016-5195, Dirty Pipe CVE-2022-0847, which wrote into read-only files)
   works from inside the jail as well, as it does from a container without seccomp. Keep the
@@ -801,14 +804,15 @@ Security notes:
 
 Limits:
 
-- The jail isolates the filesystem, processes, SysV/POSIX IPC and the hostname. The network
-  is the host's (including abstract Unix sockets); there is no user-namespace remapping.
+- The jail isolates the filesystem, processes, SysV/POSIX IPC, the hostname and the cgroup
+  view. The network is the host's (including abstract Unix sockets); there is no
+  user-namespace remapping.
 - Absolute host paths in `start_command`, environment values or config files must be the
   paths as seen inside (`/opt/myapp/bin/x` becomes `/bin/x` or `./bin/x`). Logs are written by the
   daemon from the host side, so `logs:` paths are unaffected.
-- No `/dev/shm`, `/dev/tty` or `/dev/pts`: POSIX shared memory and named semaphores
-  (`shm_open`, `sem_open`, Python `multiprocessing` locks) fail. `/dev` is reserved, so
-  `jail_mounts` cannot add them.
+- No `/dev/tty`, `/dev/pts` or hardware devices. `/dev` is reserved, so `jail_mounts`
+  cannot add them. POSIX shared memory and semaphores work (private `/dev/shm`), but are
+  not shared with other services, and nothing in `/dev/shm` can be executed.
 - No seccomp filter: system calls are not restricted beyond what a non-root user may do.
 - File capabilities do not work in a jail: `no_new_privs` stops `execve` from granting them,
   so a binary given `cap_net_bind_service` (`add_net_bind_capability`) cannot bind ports

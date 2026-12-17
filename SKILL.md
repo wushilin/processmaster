@@ -71,6 +71,8 @@ process:
   # jail: true                      # optional: workdir becomes "/" (needs non-root user);
   # jail_mounts: [$essential, {source: /data, target: /data, writable: true}]
   #                                 # see README "Jails"; paths in start_command are then in-jail
+  # net_bind_service: true          # optional: non-root service may bind ports < 1024
+  # limits: {open_files: 65536, locked_memory: 64MiB}   # optional: RLIMIT_NOFILE / RLIMIT_MEMLOCK
   environment:                      # map form; list form [{name, value}] also accepted
     DB_PASSWORD: "@file:///etc/myapp/db_password"   # also @base64://..., @hex://..., or literal
     PORT: 8080                      # ints/bools taken as text; quote decimals ("1.10")
